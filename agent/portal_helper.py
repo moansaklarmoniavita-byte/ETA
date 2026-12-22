@@ -160,11 +160,13 @@ def _ensure_arabic(page: Page, log_fn=log) -> None:
     try:
         body_txt = page.inner_text("body")[:800]
         if any(k in body_txt for k in ("Document Version", "New Document", "INVOICES", "Recent Documents")):
-            ar_btn = page.get_by_text("عربي", exact=True)
-            if ar_btn.count() > 0 and ar_btn.first.is_visible():
-                ar_btn.first.click()
-                time.sleep(1.5)
-                log_fn("✓ تم التحويل للواجهة العربية.")
+            for lbl in ("عربى", "عربي"):
+                ar_btn = page.get_by_text(lbl, exact=True)
+                if ar_btn.count() > 0 and ar_btn.first.is_visible():
+                    ar_btn.first.click()
+                    time.sleep(1.5)
+                    log_fn("✓ تم التحويل للواجهة العربية.")
+                    return
     except Exception:
         pass
 
@@ -229,15 +231,22 @@ def click_visible_text(page: Page, candidates: list[str], exact: bool = False, t
     return False
 
 
-def pick_fluent_option(page: Page, option_text: str, timeout: int = 6000) -> bool:
+def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000) -> bool:
+    """Select an option from an open Fluent UI Callout/Listbox portal."""
     target = norm_ar(option_text)
     deadline = time.time() + timeout / 1000.0
+    selector = (
+        ".ms-Layer--fixed [role='option'], "
+        ".ms-Callout [role='option'], "
+        "button.ms-ComboBox-option, "
+        "button.ms-Dropdown-item, "
+        "[role='option']"
+    )
     while time.time() < deadline:
-        # Fluent UI / Fabric / ARIA listbox options
-        opts = page.locator("[role='option'], .ms-Dropdown-item, .ms-ComboBox-option, li[role='option']")
+        opts = page.locator(selector)
         count = opts.count()
         if count > 0:
-            # 1. exact normalized match
+            # 1. Exact normalized match (or starts with code/label followed by space/newline)
             for i in range(count):
                 el = opts.nth(i)
                 try:
@@ -250,7 +259,7 @@ def pick_fluent_option(page: Page, option_text: str, timeout: int = 6000) -> boo
                         return True
                 except Exception:
                     continue
-            # 2. substring normalized match
+            # 2. Substring normalized match
             for i in range(count):
                 el = opts.nth(i)
                 try:
@@ -263,63 +272,57 @@ def pick_fluent_option(page: Page, option_text: str, timeout: int = 6000) -> boo
                         return True
                 except Exception:
                     continue
-        time.sleep(0.25)
+        time.sleep(0.2)
     return False
 
 
-def open_and_pick_after_label(page: Page, label_text: str, option_text: str, scope=None) -> bool:
-    root = scope or page
+def _open_fluent_control(control) -> None:
+    """Open a Fluent UI .ms-ComboBox or .ms-Dropdown reliably without pressing Escape."""
+    caret = control.locator("button.ms-ComboBox-CaretDown-button").first
+    if caret.count() > 0 and caret.is_visible():
+        caret.scroll_into_view_if_needed()
+        caret.click()
+        return
+    control.scroll_into_view_if_needed()
+    control.click()
+
+
+def _select_fluent_control(page: Page, control, option_text: str, timeout: int = 7000) -> bool:
+    control.wait_for(state="visible", timeout=10000)
+    _open_fluent_control(control)
+    time.sleep(0.35)
+    if pick_fluent_option(page, option_text, timeout=timeout):
+        time.sleep(0.3)
+        return True
+    # Fallback: type inside ComboBox input if present (never press Escape inside ms-Panel!)
+    inp = control.locator("input.ms-ComboBox-Input").first
+    if inp.count() > 0 and inp.is_visible():
+        inp.click()
+        inp.fill(option_text)
+        time.sleep(0.6)
+        if pick_fluent_option(page, option_text, timeout=timeout):
+            time.sleep(0.3)
+            return True
+    return False
+
+
+def _click_wizard_continue(page: Page) -> None:
+    btn = page.locator("div.navigation > button.ms-Button--primary:not(.previousBtn-documentSubmission)").first
+    if btn.count() == 0:
+        btn = page.locator("div.navigation button.ms-Button--primary:not(.previousBtn-documentSubmission)").first
+    btn.wait_for(state="visible", timeout=15000)
+    btn.scroll_into_view_if_needed()
+    btn.click()
+
+
+def _dismiss_teaching_bubble(page: Page) -> None:
     try:
-        label = root.get_by_text(label_text, exact=False).first
-        if label.count() == 0:
-            return False
-        # Walk up up to 4 ancestors to find a clickable dropdown/combobox
-        for depth in range(1, 5):
-            container = label.locator(f"xpath=ancestor::div[{depth}]")
-            combo = container.locator(
-                "[role='combobox'], .ms-Dropdown, .ms-ComboBox, select, button[aria-haspopup='listbox']"
-            ).first
-            if combo.count() > 0 and combo.is_visible():
-                tag = combo.evaluate("el => el.tagName.toLowerCase()")
-                if tag == "select":
-                    combo.select_option(label=option_text)
-                    return True
-                combo.scroll_into_view_if_needed()
-                combo.click()
-                time.sleep(0.35)
-                if pick_fluent_option(page, option_text):
-                    time.sleep(0.25)
-                    return True
-                # Some comboboxes allow typing to filter
-                inp = container.locator("input").first
-                if inp.count() > 0 and inp.is_visible():
-                    inp.fill(option_text)
-                    time.sleep(0.6)
-                    if pick_fluent_option(page, option_text):
-                        return True
-                    inp.press("Escape")
+        close_btn = page.locator(".ms-TeachingBubble-closebutton, button.ms-Callout-closeButton").first
+        if close_btn.count() > 0 and close_btn.is_visible():
+            close_btn.click()
+            time.sleep(0.3)
     except Exception:
         pass
-    return False
-
-
-def fill_after_label(page: Page, label_text: str, value: str, scope=None) -> bool:
-    root = scope or page
-    try:
-        label = root.get_by_text(label_text, exact=False).first
-        if label.count() == 0:
-            return False
-        for depth in range(1, 5):
-            container = label.locator(f"xpath=ancestor::div[{depth}]")
-            inp = container.locator("input:not([disabled]):not([readonly]), textarea:not([disabled]):not([readonly])").first
-            if inp.count() > 0 and inp.is_visible():
-                inp.scroll_into_view_if_needed()
-                inp.click()
-                inp.fill(str(value))
-                return True
-    except Exception:
-        pass
-    return False
 
 
 def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
@@ -327,74 +330,72 @@ def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
     already_ready = False
     try:
         if "/newdocument" in (page.url or "").lower():
-            ver_el = page.get_by_text("نسخة الوثيقة", exact=False)
-            if ver_el.count() > 0 and ver_el.first.is_visible():
+            nd = page.locator(".newDocumentPart")
+            if nd.count() > 0 and nd.first.is_visible():
                 already_ready = True
     except Exception:
         already_ready = False
 
     if not already_ready:
         _safe_goto(page, f"{PORTAL_BASE}/newdocument")
-        # If session expired and redirected to login, pause for manual login
         if _is_login_url(page.url):
             wait_for_login(page, log_fn=log_fn)
             if "/newdocument" not in (page.url or "").lower():
                 _safe_goto(page, f"{PORTAL_BASE}/newdocument")
         _ensure_arabic(page, log_fn=log_fn)
 
-    page.get_by_text("نسخة الوثيقة", exact=False).first.wait_for(state="visible", timeout=25000)
+    nd = page.locator(".newDocumentPart").first
+    nd.wait_for(state="visible", timeout=25000)
     time.sleep(0.8)
 
-    # Set version to v 1.0 if currently v 0.9
-    if page.get_by_text("v 0.9", exact=False).count() > 0 and page.get_by_text("v 0.9", exact=False).first.is_visible():
-        if not open_and_pick_after_label(page, "نسخة الوثيقة", "v 1.0"):
-            page.get_by_text("v 0.9", exact=False).first.click()
-            time.sleep(0.3)
-            if not pick_fluent_option(page, "v 1.0"):
-                raise RuntimeError("تعذر اختيار نسخة الوثيقة v 1.0")
+    # Version ComboBox inside .newDocumentPart (index 0 = نوع المستند, index 1 = نسخة الوثيقة)
+    combos = nd.locator(".ms-ComboBox")
+    ver_combo = combos.nth(1) if combos.count() >= 2 else nd.locator(".ms-ComboBox").last
+    ver_inp = ver_combo.locator("input.ms-ComboBox-Input").first
+    cur_ver = (ver_inp.input_value() if ver_inp.count() > 0 else ver_combo.inner_text()) or ""
+    if "1.0" not in cur_ver:
+        if not _select_fluent_control(page, ver_combo, "v 1.0"):
+            raise RuntimeError("تعذر اختيار نسخة الوثيقة v 1.0")
 
-    # Set subtype to فاتورة بسيطة
-    if not open_and_pick_after_label(page, "النوع الفرعي للفاتورة", "فاتورة بسيطة"):
-        if click_visible_text(page, ["إفتراضي", "افتراضي"]):
-            time.sleep(0.3)
-            if not pick_fluent_option(page, "فاتورة بسيطة"):
-                raise RuntimeError("تعذر اختيار النوع الفرعي (فاتورة بسيطة)")
+    # Subtype Dropdown inside .DocumentSubTypeSelector
+    subtype_dd = page.locator(".DocumentSubTypeSelector .ms-Dropdown").first
+    cur_sub = subtype_dd.inner_text() if subtype_dd.count() > 0 else ""
+    if "بسيطة" not in cur_sub:
+        if not _select_fluent_control(page, subtype_dd, "فاتورة بسيطة"):
+            raise RuntimeError("تعذر اختيار النوع الفرعي (فاتورة بسيطة)")
 
     time.sleep(0.4)
-    if not click_visible_text(page, ["ابدأ"], exact=True):
-        raise RuntimeError("تعذر الضغط على زر 'ابدأ'")
-    page.wait_for_url("**/documentSubmission**", timeout=20000)
-    page.get_by_text("معلومات أساسية", exact=False).first.wait_for(state="visible", timeout=20000)
-    time.sleep(0.6)
+    # Click enabled Start button inside .newDocumentPart (ignore disabled .templatePart Start button)
+    start_btn = page.locator(".newDocumentPart button.ms-Button--primary:not(.is-disabled)").first
+    start_btn.wait_for(state="visible", timeout=10000)
+    start_btn.click()
+
+    page.wait_for_url("**/documentSubmission**", timeout=25000)
+    page.locator("button#wizard_BasicInfo[role='tab']").first.wait_for(state="visible", timeout=25000)
+    time.sleep(0.8)
 
     # Step 1: leave internalID & issueDate as auto per user workflow, click استمر
-    if not click_visible_text(page, ["استمر"], exact=False):
-        raise RuntimeError("تعذر الانتقال من الخطوة 1 (استمر)")
-    page.get_by_text("المُصدر والمستلم", exact=False).first.wait_for(state="visible", timeout=20000)
+    _click_wizard_continue(page)
+    page.locator("div.receiver .edit_address button.ms-pencilIcon").first.wait_for(state="visible", timeout=20000)
     time.sleep(0.6)
 
 
-def fill_buyer_step(page: Page, doc: dict) -> None:
-    log("2/4 تعبئة بيانات المشتري والعنوان...")
+def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
+    log_fn("2/4 تعبئة بيانات المشتري والعنوان...")
     receiver = doc.get("receiver") or {}
     buyer_type = str(receiver.get("type") or "P").upper()
-    type_label = {"P": "شخص", "B": "أعمال", "F": "أجنبي"}.get(buyer_type, "شخص")
+    # Portal ComboBox options use no hamza: اعمال / شخص / اجنبي
+    type_label = {"P": "شخص", "B": "اعمال", "F": "اجنبي"}.get(buyer_type, "شخص")
 
-    # Buyer panel sits alongside البائع
-    buyer_section = page.locator("xpath=//*[contains(normalize-space(.), 'المشتري')]/ancestor::div[contains(., 'الاسم')][1]")
-    scope = buyer_section.first if buyer_section.count() > 0 else page
+    # All 4 wizard tabpanels stay mounted in DOM — pick the interactive Step 2 .receiver (has .edit_address)
+    buyer_box = page.locator("div.receiver").filter(has=page.locator(".edit_address")).first
+    buyer_box.wait_for(state="visible", timeout=15000)
 
-    # Switch buyer type dropdown (portal defaults to أعمال)
-    if buyer_type != "B":
-        switched = False
-        for cur in ("أعمال", "اعمال"):
-            if click_visible_text(page, [cur], exact=True):
-                time.sleep(0.3)
-                if pick_fluent_option(page, type_label):
-                    switched = True
-                    break
-        if not switched:
-            open_and_pick_after_label(page, "المشتري", type_label)
+    type_combo = buyer_box.locator(".issuer_line .ms-ComboBox").first
+    cur_type = norm_ar(type_combo.locator("input.ms-ComboBox-Input").first.input_value())
+    if cur_type != norm_ar(type_label):
+        if not _select_fluent_control(page, type_combo, type_label):
+            raise RuntimeError(f"تعذر تغيير نوع المشتري إلى: {type_label}")
         time.sleep(0.6)
 
     buyer_name = str(receiver.get("name") or "").strip()
@@ -402,203 +403,257 @@ def fill_buyer_step(page: Page, doc: dict) -> None:
     addr = receiver.get("address") or {}
 
     if buyer_type == "B" and buyer_id:
-        reg_inp = page.locator("input[placeholder*='رقم التسجيل'], input[placeholder*='التسجيل']").first
-        if reg_inp.count() > 0 and reg_inp.is_visible():
-            reg_inp.fill(buyer_id)
-            click_visible_text(page, ["بحث"], exact=False)
-            time.sleep(1.5)
+        reg_inp = buyer_box.locator(".issuer_line input.ms-TextField-field").first
+        reg_inp.fill(buyer_id)
+        buyer_box.locator("button.btn-search").first.click()
+        time.sleep(1.8)
     else:
-        if buyer_name:
-            if not fill_after_label(page, "الاسم *", buyer_name, scope=scope):
-                fill_after_label(page, "الاسم", buyer_name, scope=scope)
+        # For P (شخص): lower .ViewIDField input starts disabled until upper search + بحث runs
         if buyer_id:
-            if not fill_after_label(page, "الرقم القومي *", buyer_id, scope=scope):
-                # Fallback: avoid the top search input if labeled fields aren't scoped
-                nid_inputs = page.locator("input[placeholder*='الرقم القومي']")
-                if nid_inputs.count() > 0:
-                    nid_inputs.first.fill(buyer_id)
-                    if not click_visible_text(page, ["بحث"], exact=False):
-                        pass
-                    time.sleep(1.0)
+            search_nid = buyer_box.locator(".issuer_line input.ms-TextField-field[placeholder*='الرقم القومي'], .issuer_line input.ms-TextField-field[maxlength='14']").first
+            if search_nid.count() > 0 and search_nid.is_visible():
+                search_nid.click()
+                search_nid.fill(buyer_id)
+                buyer_box.locator("button.btn-search").first.click()
+                time.sleep(1.5)
+        if buyer_name:
+            name_inp = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
+            name_inp.wait_for(state="visible", timeout=10000)
+            name_inp.click()
+            name_inp.fill(buyer_name)
 
-    # Open address drawer
-    if not click_visible_text(page, ["تعديل"], exact=True):
-        raise RuntimeError("تعذر فتح نافذة تعديل عنوان المشتري")
-    drawer = page.locator(".ms-Panel-main, [role='dialog']").last
-    drawer.wait_for(state="visible", timeout=10000)
-    time.sleep(0.5)
+    # Open address drawer (عنوان المشتري)
+    buyer_box.locator(".edit_address button.ms-pencilIcon").first.click()
+    panel = page.locator(".ms-Panel .ms-Panel-main").last
+    panel.wait_for(state="visible", timeout=12000)
+    time.sleep(0.6)
 
     gov = str(addr.get("governate") or "").strip()
     city = str(addr.get("regionCity") or "").strip()
     street = str(addr.get("street") or city or "الشارع الرئيسي").strip()
     bldg = str(addr.get("buildingNumber") or "1").strip()
 
-    if not open_and_pick_after_label(page, "الدولة", "مصر", scope=drawer):
-        log("! تنبيه: لم يُغيّر حقل الدولة (قد يكون مصر بالفعل).")
-    time.sleep(0.4)
-    if gov and not open_and_pick_after_label(page, "المحافظة", gov, scope=drawer):
-        raise RuntimeError(f"تعذر اختيار المحافظة: {gov}")
+    # Country ComboBox (index 0). Selecting مصر dynamically converts Gov & City into ComboBoxes!
+    country_combo = panel.locator(".ms-ComboBox").nth(0)
+    cur_country = norm_ar(country_combo.locator("input.ms-ComboBox-Input").first.input_value())
+    if cur_country != norm_ar("مصر"):
+        if not _select_fluent_control(page, country_combo, "مصر"):
+            raise RuntimeError("تعذر اختيار الدولة: مصر")
+
+    # Wait until Governorate & City become .ms-ComboBox (total >= 3 ComboBoxes)
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        if panel.locator(".ms-ComboBox").count() >= 3:
+            break
+        time.sleep(0.25)
+    if panel.locator(".ms-ComboBox").count() < 3:
+        raise RuntimeError("لم تتحول حقول المحافظة والمدينة لقوائم بعد اختيار مصر.")
+
+    if gov:
+        if not _select_fluent_control(page, panel.locator(".ms-ComboBox").nth(1), gov):
+            raise RuntimeError(f"تعذر اختيار المحافظة: {gov}")
+        time.sleep(0.7)
+    if city:
+        if not _select_fluent_control(page, panel.locator(".ms-ComboBox").nth(2), city):
+            raise RuntimeError(f"تعذر اختيار المدينة: {city}")
+        time.sleep(0.4)
+
+    # Once مصر is selected: .ms-TextField [0] = رقم المبنى *, [1] = اسم الشارع *
+    addr_inputs = panel.locator(".ms-TextField input.ms-TextField-field")
+    addr_inputs.nth(0).click()
+    addr_inputs.nth(0).fill(bldg)
+    addr_inputs.nth(1).click()
+    addr_inputs.nth(1).fill(street)
+    # Never press Enter inside .ms-Panel (triggers draft save check HTTP 400); click حفظ directly
+    panel.locator(".ms-Panel-footer button.ms-Button--primary").first.click()
+    panel.wait_for(state="hidden", timeout=10000)
     time.sleep(0.6)
-    if city and not open_and_pick_after_label(page, "المدينة", city, scope=drawer):
-        raise RuntimeError(f"تعذر اختيار المدينة: {city}")
-    time.sleep(0.3)
-    if not fill_after_label(page, "رقم المبنى", bldg, scope=drawer):
-        raise RuntimeError("تعذر إدخال رقم المبنى")
-    if not fill_after_label(page, "اسم الشارع", street, scope=drawer):
-        raise RuntimeError("تعذر إدخال اسم الشارع")
 
-    # Click حفظ inside drawer
-    save_btn = drawer.get_by_role("button", name=re.compile("حفظ")).first
-    if save_btn.count() == 0:
-        save_btn = drawer.get_by_text("حفظ", exact=True).first
-    save_btn.click()
-    time.sleep(0.8)
-
-    if not click_visible_text(page, ["استمر"], exact=False):
-        raise RuntimeError("تعذر الانتقال من الخطوة 2 إلى البنود (استمر)")
-    page.get_by_text("اضافة تفاصيل", exact=False).first.wait_for(state="visible", timeout=20000)
+    _click_wizard_continue(page)
+    page.locator("div.documentSubmission_lineItems").first.wait_for(state="visible", timeout=20000)
     time.sleep(0.6)
 
 
-def fill_lines_step(page: Page, doc: dict) -> None:
+def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
     lines = doc.get("invoiceLines") or []
-    log(f"3/4 إضافة البنود ({len(lines)} بند)...")
+    log_fn(f"3/4 إضافة البنود ({len(lines)} بند)...")
+
+    items_section = page.locator("div.documentSubmission_lineItems").first
+    items_section.wait_for(state="visible", timeout=20000)
 
     for idx, line in enumerate(lines, start=1):
-        log(f"  - بند {idx}: {line.get('itemCode')} × {line.get('quantity')} @ {line.get('unitValue', {}).get('amountEGP')}")
-        if not click_visible_text(page, ["اضافة تفاصيل", "إضافة تفاصيل"], exact=False):
-            raise RuntimeError(f"تعذر فتح درج إضافة بند #{idx}")
-        drawer = page.locator(".ms-Panel-main, [role='dialog']").last
-        drawer.wait_for(state="visible", timeout=10000)
-        time.sleep(0.5)
-
         item_type = str(line.get("itemType") or "EGS").upper()
         item_code = str(line.get("itemCode") or "").strip()
-        suffix = str(line.get("internalCode") or "").strip()
-        if not suffix and item_code.startswith("EG-"):
-            parts = item_code.split("-")
-            suffix = "-".join(parts[2:]) if len(parts) >= 3 else item_code
-
-        # Switch code type GS1 -> EGS if needed
-        if item_type == "EGS":
-            gs1_el = drawer.get_by_text("GS1", exact=True)
-            if gs1_el.count() > 0 and gs1_el.first.is_visible():
-                gs1_el.first.click()
-                time.sleep(0.3)
-                pick_fluent_option(page, "EGS")
-                time.sleep(0.4)
-
-        # Search item code
-        search_box = drawer.locator("input[type='text'], input[role='searchbox'], input:not([type])").first
-        search_box.click()
-        search_box.fill(suffix or item_code)
-        time.sleep(0.8)
-
-        # Click search icon if results aren't visible yet
-        matched = drawer.get_by_text(item_code, exact=False)
-        if matched.count() == 0:
-            search_btn = drawer.locator("button[aria-label*='search' i], button[aria-label*='بحث'], .ms-SearchBox-iconContainer").first
-            if search_btn.count() > 0:
-                search_btn.click()
-                time.sleep(1.2)
-            else:
-                search_box.press("Enter")
-                time.sleep(1.2)
-            matched = drawer.get_by_text(item_code, exact=False)
-
-        if matched.count() == 0 and suffix:
-            matched = drawer.get_by_text(suffix, exact=False)
-        if matched.count() == 0:
-            raise RuntimeError(f"لم يُعثر على الصنف في البوابة: {item_code}")
-        matched.first.scroll_into_view_if_needed()
-        matched.first.click()
-        time.sleep(0.9)
-
         qty = str(line.get("quantity") or 1)
         unit_price = str((line.get("unitValue") or {}).get("amountEGP") or 0)
         unit_type = str(line.get("unitType") or "EA").upper()
         disc_rate = float((line.get("discount") or {}).get("rate") or 0)
+        log_fn(f"  - بند {idx}: {item_code} × {qty} @ {unit_price}")
 
-        fill_after_label(page, "الكمية", qty, scope=drawer)
-        if unit_type == "EA":
-            open_and_pick_after_label(page, "نوع الوحدة", "EA", scope=drawer)
-        else:
-            open_and_pick_after_label(page, "نوع الوحدة", unit_type, scope=drawer)
-        if not fill_after_label(page, "سعر الوحدة", unit_price, scope=drawer):
-            raise RuntimeError(f"تعذر إدخال سعر الوحدة للبند #{idx}")
+        # Click top command bar "+ اضافة تفاصيل" button
+        add_detail_btn = items_section.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
+        if add_detail_btn.count() == 0:
+            add_detail_btn = items_section.get_by_text("اضافة تفاصيل", exact=False).first
+        add_detail_btn.scroll_into_view_if_needed()
+        add_detail_btn.click()
+
+        panel = page.locator(".ms-Panel .ms-Panel-main").last
+        panel.wait_for(state="visible", timeout=12000)
+        time.sleep(0.6)
+
+        # Code type dropdown (index 0: GS1 / EGS)
+        code_dd = panel.locator(".ms-Dropdown").nth(0)
+        if item_type == "EGS" and "EGS" not in code_dd.inner_text().upper():
+            if not _select_fluent_control(page, code_dd, "EGS"):
+                raise RuntimeError("تعذر تحويل نوع الكود من GS1 إلى EGS")
+            time.sleep(0.8)
+
+        # EGS search requires "<RIN>-<suffix>" (strip leading "EG-"), then click magnifying glass button!
+        search_query = item_code
+        if item_type == "EGS" and search_query.upper().startswith("EG-"):
+            search_query = search_query[3:]
+        item_combo = panel.locator(".ms-ComboBox").nth(0)
+        item_inp = item_combo.locator("input.ms-ComboBox-Input").first
+        item_inp.click()
+        item_inp.fill(search_query)
+        time.sleep(0.3)
+
+        # Primary button inside .ms-Panel-content is the search magnifying glass button
+        search_btn = panel.locator(".ms-Panel-content button.ms-Button--primary").first
+        search_btn.click()
+        time.sleep(0.8)
+
+        # Select matching option from .ms-Callout
+        if not pick_fluent_option(page, item_code, timeout=9000):
+            if not pick_fluent_option(page, search_query, timeout=4000):
+                raise RuntimeError(f"لم يُعثر على الصنف في البوابة بعد البحث بـ {search_query}")
+        time.sleep(0.8)
+
+        # Fill panel numeric inputs: [2]=الكمية, [4]=سعر الوحدة ج.م, [6]=خصم %
+        text_inputs = panel.locator(".ms-TextField input.ms-TextField-field")
+        qty_inp = text_inputs.nth(2)
+        qty_inp.click()
+        qty_inp.fill(qty)
+
+        # Unit Type ComboBox (index 1 inside .ms-Panel)
+        unit_combo = panel.locator(".ms-ComboBox").nth(1)
+        cur_unit = unit_combo.locator("input.ms-ComboBox-Input").first.input_value()
+        if unit_type not in cur_unit.upper():
+            if not _select_fluent_control(page, unit_combo, unit_type):
+                log_fn(f"! تنبيه: تعذر تغيير نوع الوحدة إلى {unit_type}")
+
+        price_inp = text_inputs.nth(4)
+        price_inp.click()
+        price_inp.fill(unit_price)
+        price_inp.press("Tab")
+        time.sleep(0.3)
 
         if disc_rate > 0:
-            fill_after_label(page, "خصم", str(disc_rate), scope=drawer)
+            disc_inp = text_inputs.nth(6)
+            disc_inp.click()
+            disc_inp.fill(str(disc_rate))
+            disc_inp.press("Tab")
+            time.sleep(0.3)
 
-        # Add taxes
+        # Add taxes: .ms-Panel button.ms-Button--action .last = "+ أضف الضريبة"
         taxable_items = line.get("taxableItems") or []
-        for tax in taxable_items:
+        for t_idx, tax in enumerate(taxable_items):
             t_type = str(tax.get("taxType") or "T1")
             t_sub = str(tax.get("subType") or "V009")
             t_rate = str(tax.get("rate") if tax.get("rate") is not None else 14)
 
-            add_tax_btn = drawer.get_by_text("أضف الضريبة", exact=False).first
-            if add_tax_btn.count() > 0:
-                add_tax_btn.scroll_into_view_if_needed()
-                add_tax_btn.click()
-                time.sleep(0.5)
+            add_tax_btn = panel.locator("button.ms-Button--action").filter(has_text="أضف الضريبة").first
+            if add_tax_btn.count() == 0:
+                add_tax_btn = panel.locator("button.ms-Button--action").last
+            add_tax_btn.scroll_into_view_if_needed()
+            add_tax_btn.click()
+            time.sleep(0.6)
 
-            # Pick tax type / subtype / rate
-            tax_tbl = drawer.locator("table, [role='grid']").last
-            t_scope = tax_tbl if tax_tbl.count() > 0 else drawer
-            combos = t_scope.locator("[role='combobox'], .ms-Dropdown")
-            if combos.count() >= 1:
-                combos.nth(0).click()
-                time.sleep(0.3)
-                pick_fluent_option(page, t_type)
-                time.sleep(0.4)
-            if combos.count() >= 2:
-                combos.nth(1).click()
-                time.sleep(0.3)
-                pick_fluent_option(page, t_sub)
-                time.sleep(0.3)
-            rate_inps = t_scope.locator("input:not([disabled]):not([readonly])")
-            if rate_inps.count() >= 1:
-                rate_inps.first.fill(t_rate)
-                time.sleep(0.2)
+            tax_row = panel.locator(".ms-DetailsRow").nth(t_idx)
+            tax_row.wait_for(state="visible", timeout=8000)
 
-        # Submit line item (+ أضف)
-        add_btn = drawer.get_by_role("button", name=re.compile(r"^\+?\s*أضف\s*$")).first
-        if add_btn.count() == 0:
-            add_btn = drawer.get_by_text("أضف", exact=True).last
+            type_dd = tax_row.locator(".ms-Dropdown").nth(0)
+            if not _select_fluent_control(page, type_dd, t_type):
+                raise RuntimeError(f"تعذر اختيار نوع الضريبة: {t_type}")
+            time.sleep(0.5)
+
+            # Selecting T1 auto-defaults subtype to V009; only open if needed
+            sub_dd = tax_row.locator(".ms-Dropdown").nth(1)
+            if t_sub.upper() not in sub_dd.inner_text().upper():
+                if not _select_fluent_control(page, sub_dd, t_sub):
+                    raise RuntimeError(f"تعذر اختيار النوع الفرعي للضريبة: {t_sub}")
+                time.sleep(0.3)
+
+            rate_inp = tax_row.locator(".ms-TextField input.ms-TextField-field").nth(0)
+            rate_inp.click()
+            rate_inp.fill(t_rate)
+            rate_inp.press("Tab")
+            time.sleep(0.4)
+
+        # Commit line item (+ أضف) inside drawer footer
+        add_btn = panel.locator(".ms-Panel-footer button.ms-Button--primary").first
         add_btn.scroll_into_view_if_needed()
         add_btn.click()
-        time.sleep(1.0)
+        panel.wait_for(state="hidden", timeout=12000)
+        time.sleep(0.8)
 
-    if not click_visible_text(page, ["استمر"], exact=False):
-        raise RuntimeError("تعذر الانتقال من البنود إلى الملخص (استمر)")
-    page.get_by_text("تسجيل وإرسال", exact=False).first.wait_for(state="visible", timeout=20000)
-    time.sleep(0.6)
+    _click_wizard_continue(page)
+    page.locator("div.summarySubmission").first.wait_for(state="visible", timeout=20000)
+    time.sleep(0.8)
 
 
-def finalize_step(page: Page, mode: str, internal_id: str) -> tuple[str, str]:
+def finalize_step(page: Page, mode: str, internal_id: str, log_fn=log) -> tuple[str, str]:
     """Return (eta_status, message)."""
-    if mode == "draft":
-        log(f"4/4 حفظ الفاتورة {internal_id} كمسودة على البوابة (لتوقيع حتى 10 مسودات بـ PIN واحد)...")
-        if not click_visible_text(page, ["حفظ"], exact=True):
-            raise RuntimeError("تعذر الضغط على زر 'حفظ' في خطوة الملخص")
-        time.sleep(2.5)
-        body = page.inner_text("body")
-        if "تم حفظ" in body or "المسودة" in body or "saved" in body.lower():
-            return "PortalDraft", "تم حفظ المسودة على بوابة الضرائب — ادخل (مسودة) لتوقيع حتى 10 فواتير بـ PIN واحد."
-        return "PortalDraft", "تم الضغط على حفظ — راجع تبويب (مسودة) على بوابة الضرائب."
+    _dismiss_teaching_bubble(page)
 
-    log(f"4/4 فتح نافذة التوقيع للفاتورة {internal_id} — اختر الشهادة وادخل الـ PIN يدوياً في النافذة...")
-    if not click_visible_text(page, ["تسجيل وإرسال"], exact=False):
-        raise RuntimeError("تعذر الضغط على زر 'تسجيل وإرسال'")
-    log("⏳ في انتظار إكمال التوقيع (Sign Now + PIN) خلال 3 دقائق...")
+    if mode == "draft":
+        log_fn(f"4/4 حفظ الفاتورة {internal_id} كمسودة على البوابة...")
+        save_btn = page.locator(
+            "div.navigation button.ms-Button--hasMenu[aria-roledescription='split button']"
+        ).first
+        if save_btn.count() == 0:
+            save_btn = page.locator("div.navigation button").filter(has_text="حفظ").first
+        save_btn.wait_for(state="visible", timeout=10000)
+
+        saved_info: dict[str, Any] = {}
+        try:
+            with page.expect_response(
+                lambda r: "/api/v1/documents/drafts" in r.url and r.request.method == "POST",
+                timeout=15000,
+            ) as resp_info:
+                save_btn.click()
+            resp = resp_info.value
+            if resp.ok:
+                saved_info = resp.json()
+            else:
+                raise RuntimeError(f"فشل حفظ المسودة (HTTP {resp.status}): {resp.text()[:300]}")
+        except PwTimeout:
+            # Fallback to checking UI confirmation text
+            time.sleep(1.5)
+            body = page.inner_text("body")
+            if "مسودة (جاهزة)" in body or "تم الحفظ" in body:
+                return "PortalDraft", "تم حفظ المسودة (جاهزة) على بوابة الضرائب — وقّع حتى 10 مسودات بـ PIN واحد."
+            raise RuntimeError("لم تصل استجابة تأكيد حفظ المسودة من بوابة الضرائب.")
+
+        draft_id = saved_info.get("draftId", "")
+        ready = saved_info.get("isSubmissionReady", False)
+        errors = saved_info.get("errors") or []
+        if errors or not ready:
+            raise RuntimeError(f"المسودة اتحفظت #{draft_id} لكن غير جاهزة: {errors}")
+        return "PortalDraft", f"تم حفظ المسودة جاهزة (#{draft_id}) — ادخل (مسودة) ووقّع حتى 10 فواتير بـ PIN واحد!"
+
+    log_fn(f"4/4 فتح نافذة التوقيع للفاتورة {internal_id} — اختر الشهادة وادخل الـ PIN يدوياً...")
+    sign_btn = page.locator("div.navigation button.ms-Button--primary").filter(has_text="تسجيل وإرسال").first
+    sign_btn.wait_for(state="visible", timeout=10000)
+    sign_btn.click()
+    log_fn("⏳ في انتظار إكمال التوقيع (Sign Now + PIN) خلال 3 دقائق...")
     deadline = time.time() + 180
     while time.time() < deadline:
         time.sleep(2)
         try:
             body = page.inner_text("body")
             if "تم ارسال المستند" in body or "تم إرسال المستند" in body or "Document Submitted" in body:
-                log(f"✓ تم إرسال الفاتورة {internal_id} بنجاح عبر البوابة!")
+                log_fn(f"✓ تم إرسال الفاتورة {internal_id} بنجاح عبر البوابة!")
                 return "PortalSubmitted", "تم الإرسال والتوقيع بنجاح عبر بوابة الضرائب."
         except Exception:
             pass
@@ -669,9 +724,9 @@ def run_portal_assist(
                 log_fn(f"▶ استلام مهمة {job_id[:8]} للفاتورة {internal_id}")
                 try:
                     start_new_simple_invoice_v1(page, log_fn=log_fn)
-                    fill_buyer_step(page, doc)
-                    fill_lines_step(page, doc)
-                    eta_status, msg = finalize_step(page, mode, internal_id)
+                    fill_buyer_step(page, doc, log_fn=log_fn)
+                    fill_lines_step(page, doc, log_fn=log_fn)
+                    eta_status, msg = finalize_step(page, mode, internal_id, log_fn=log_fn)
                     erp.report_result(
                         job_id,
                         {
