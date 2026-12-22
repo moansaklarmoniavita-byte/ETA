@@ -133,37 +133,81 @@ class ErpQueueClient:
         resp.raise_for_status()
 
 
-def wait_for_login(page: Page, timeout_sec: int = 300) -> None:
-    log("فتح بوابة الضرائب...")
-    page.goto(f"{PORTAL_BASE}/newdocument", wait_until="domcontentloaded", timeout=45000)
-    time.sleep(2.5)
-    if "id.eta.gov.eg" in page.url.lower() or "login" in page.url.lower():
-        log("=" * 60)
-        log("سجّل دخولك يدوياً في نافذة Chrome اللي اتفتحت (الجلسة هتتحفظ).")
-        log("السكربت مش بيطلب ولا بيحفظ الإيميل أو الباسورد أو الـ PIN.")
-        log("=" * 60)
-        deadline = time.time() + timeout_sec
-        while time.time() < deadline:
-            time.sleep(2)
-            cur = page.url.lower()
-            if cur.startswith(PORTAL_BASE) and "login" not in cur:
-                break
-        else:
-            raise TimeoutError("انتهت مهلة انتظار تسجيل الدخول في بوابة الضرائب.")
-        time.sleep(3)
+def _is_login_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "id.eta.gov.eg" in u or "/login" in u or "/account/login" in u
 
-    # Ensure Arabic UI for consistent labels
+
+def _portal_has_ui(page: Page) -> bool:
     try:
-        ar_btn = page.get_by_text("عربي", exact=True)
-        if ar_btn.count() > 0 and ar_btn.first.is_visible():
-            # Switch only if English UI is currently shown
-            body_txt = page.inner_text("body")[:500]
-            if "Home" in body_txt or "INVOICES" in body_txt or "New Document" in body_txt:
+        txt = page.inner_text("body")
+    except Exception:
+        return False
+    markers = (
+        "نسخة الوثيقة",
+        "نوع المستند",
+        "وثيقة جديدة",
+        "الوثائق الأخيرة",
+        "Document Version",
+        "New Document",
+        "INVOICES",
+        "مرحبا بكم في منظومة",
+    )
+    return any(m in txt for m in markers)
+
+
+def _ensure_arabic(page: Page, log_fn=log) -> None:
+    try:
+        body_txt = page.inner_text("body")[:800]
+        if any(k in body_txt for k in ("Document Version", "New Document", "INVOICES", "Recent Documents")):
+            ar_btn = page.get_by_text("عربي", exact=True)
+            if ar_btn.count() > 0 and ar_btn.first.is_visible():
                 ar_btn.first.click()
                 time.sleep(1.5)
+                log_fn("✓ تم التحويل للواجهة العربية.")
     except Exception:
         pass
-    log("✓ تسجيل الدخول جاهز.")
+
+
+def _safe_goto(page: Page, url: str, retries: int = 3) -> None:
+    for attempt in range(1, retries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            return
+        except Exception as exc:
+            msg = str(exc)
+            if "interrupted by another navigation" in msg and attempt < retries:
+                time.sleep(1.5)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=15000)
+                except Exception:
+                    pass
+                continue
+            raise
+
+
+def wait_for_login(page: Page, timeout_sec: int = 300, log_fn=log) -> None:
+    log_fn("فتح بوابة الضرائب...")
+    _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+
+    notified_login = False
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        time.sleep(1.2)
+        cur = page.url or ""
+        if _is_login_url(cur):
+            if not notified_login:
+                notified_login = True
+                log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+                log_fn("سجّل دخولك يدوياً في نافذة Chrome اللي اتفتحت (الجلسة هتتحفظ).")
+                log_fn("البرنامج مش بيطلب ولا بيحفظ الإيميل أو الباسورد أو الـ PIN.")
+                log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            continue
+        if cur.lower().startswith(PORTAL_BASE) and _portal_has_ui(page):
+            _ensure_arabic(page, log_fn=log_fn)
+            log_fn("✓ تم التحقق من تسجيل الدخول والواجهة جاهزة.")
+            return
+    raise TimeoutError("انتهت مهلة انتظار تحميل بوابة الضرائب أو تسجيل الدخول.")
 
 
 def click_visible_text(page: Page, candidates: list[str], exact: bool = False, timeout: int = 8000) -> bool:
@@ -278,10 +322,27 @@ def fill_after_label(page: Page, label_text: str, value: str, scope=None) -> boo
     return False
 
 
-def start_new_simple_invoice_v1(page: Page) -> None:
-    log("1/4 فتح وثيقة جديدة (فاتورة v1.0 بسيطة)...")
-    page.goto(f"{PORTAL_BASE}/newdocument", wait_until="domcontentloaded", timeout=45000)
-    page.get_by_text("نسخة الوثيقة", exact=False).first.wait_for(state="visible", timeout=20000)
+def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
+    log_fn("1/4 فتح وثيقة جديدة (فاتورة v1.0 بسيطة)...")
+    already_ready = False
+    try:
+        if "/newdocument" in (page.url or "").lower():
+            ver_el = page.get_by_text("نسخة الوثيقة", exact=False)
+            if ver_el.count() > 0 and ver_el.first.is_visible():
+                already_ready = True
+    except Exception:
+        already_ready = False
+
+    if not already_ready:
+        _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+        # If session expired and redirected to login, pause for manual login
+        if _is_login_url(page.url):
+            wait_for_login(page, log_fn=log_fn)
+            if "/newdocument" not in (page.url or "").lower():
+                _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+        _ensure_arabic(page, log_fn=log_fn)
+
+    page.get_by_text("نسخة الوثيقة", exact=False).first.wait_for(state="visible", timeout=25000)
     time.sleep(0.8)
 
     # Set version to v 1.0 if currently v 0.9
@@ -544,10 +605,21 @@ def finalize_step(page: Page, mode: str, internal_id: str) -> tuple[str, str]:
     raise TimeoutError("انتهت مهلة انتظار إكمال التوقيع (3 دقائق).")
 
 
-def run_portal_assist(mode: str, max_jobs: int, probe_only: bool) -> None:
+def run_portal_assist(
+    mode: str,
+    max_jobs: int,
+    probe_only: bool,
+    log_fn=log,
+    stop_evt=None,
+    ask_manual_fn=None,
+) -> None:
     if check_live_agent_running():
-        log("⚠ تحذير: ETA-Signing-Agent.exe شغّال حالياً! أوقفه أو اقفله عشان ما يسحبش الفواتير للـ API ويرجع ISFX305.")
-        input("اضغط Enter بعد إيقاف ETA-Signing-Agent.exe للمتابعة... ")
+        log_fn("⚠ تحذير: ETA-Signing-Agent.exe شغّال حالياً! أوقفه أو اقفله عشان ما يسحبش الفواتير للـ API ويرجع ISFX305.")
+        if ask_manual_fn is None:
+            input("اضغط Enter بعد إيقاف ETA-Signing-Agent.exe للمتابعة... ")
+        else:
+            log_fn("انتظرنا 5 ثواني — لو شغّال اقفله عشان ما يسحبش المهام قبله.")
+            time.sleep(5)
 
     store = LocalStore()
     os.makedirs(PROFILE_DIR, exist_ok=True)
@@ -562,30 +634,41 @@ def run_portal_assist(mode: str, max_jobs: int, probe_only: bool) -> None:
         )
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            wait_for_login(page)
+            wait_for_login(page, log_fn=log_fn)
 
             if probe_only:
+                if "/newdocument" not in (page.url or "").lower():
+                    _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+                    time.sleep(2)
+                _ensure_arabic(page, log_fn=log_fn)
                 dump_debug(page, "probe_newdocument", "ok")
-                log("✓ اكتمل اختبار الدخول وفحص صفحة وثيقة جديدة. يمكنك إغلاق المتصفح.")
-                input("اضغط Enter لإغلاق المتصفح... ")
+                log_fn(f"✓ اكتمل اختبار الدخول وفحص عناصر البوابة وحُفظ التشخيص في: {DEBUG_FILE}")
+                if ask_manual_fn is None:
+                    input("اضغط Enter لإغلاق المتصفح... ")
+                else:
+                    while stop_evt is not None and not stop_evt.is_set():
+                        time.sleep(0.5)
                 return
 
             erp = ErpQueueClient(store)
-            log(f"جاهز لسحب الفواتير من {erp.server_url} (الوضع: {mode}) — Ctrl+C للإيقاف.")
+            log_fn(f"جاهز لسحب الفواتير من {erp.server_url} (الوضع: {mode})")
             done = 0
-            while max_jobs <= 0 or done < max_jobs:
+            while (max_jobs <= 0 or done < max_jobs) and not (stop_evt is not None and stop_evt.is_set()):
                 job = erp.claim_next_job()
                 if not job:
-                    log("لا توجد فواتير منتظرة حالياً... انتظار 8 ثواني.")
-                    time.sleep(8)
+                    log_fn("لا توجد فواتير منتظرة حالياً... انتظار 8 ثواني.")
+                    for _ in range(16):
+                        if stop_evt is not None and stop_evt.is_set():
+                            break
+                        time.sleep(0.5)
                     continue
 
                 job_id = job["id"]
                 internal_id = job.get("invoiceInternalId", "")
                 doc = job.get("etaPayload") or {}
-                log(f"▶ استلام مهمة {job_id[:8]} للفاتورة {internal_id}")
+                log_fn(f"▶ استلام مهمة {job_id[:8]} للفاتورة {internal_id}")
                 try:
-                    start_new_simple_invoice_v1(page)
+                    start_new_simple_invoice_v1(page, log_fn=log_fn)
                     fill_buyer_step(page, doc)
                     fill_lines_step(page, doc)
                     eta_status, msg = finalize_step(page, mode, internal_id)
@@ -598,14 +681,17 @@ def run_portal_assist(mode: str, max_jobs: int, probe_only: bool) -> None:
                             "resultPayload": {"mode": f"PORTAL_{mode.upper()}", "message": msg},
                         },
                     )
-                    log(f"✓ {internal_id}: {msg}")
+                    log_fn(f"✓ {internal_id}: {msg}")
                     done += 1
                 except Exception as exc:
                     err = str(exc)
-                    log(f"✗ توقف عند {internal_id}: {err}")
+                    log_fn(f"✗ توقف عند {internal_id}: {err}")
                     dump_debug(page, internal_id, err)
-                    log("يمكنك إكمال الفاتورة يدوياً في نافذة Chrome المفتوحة الآن، أو الضغط Enter للإبلاغ كـ failed.")
-                    choice = input("اكتب 's' لو كملتها وأرسلتها يدوياً، أو اضغط Enter لتسجيلها كـ failed: ").strip().lower()
+                    log_fn("ℹ يمكنك إكمال الفاتورة يدوياً في Chrome المفتوح الآن.")
+                    if ask_manual_fn is not None:
+                        choice = ask_manual_fn(internal_id, err)
+                    else:
+                        choice = input("اكتب 's' لو كملتها وأرسلتها يدوياً، أو اضغط Enter لتسجيلها كـ failed: ").strip().lower()
                     if choice == "s":
                         erp.report_result(
                             job_id,
@@ -616,6 +702,7 @@ def run_portal_assist(mode: str, max_jobs: int, probe_only: bool) -> None:
                                 "resultPayload": {"mode": "PORTAL_MANUAL_FINISH"},
                             },
                         )
+                        log_fn(f"✓ تم تسجيل {internal_id} كمرسلة يدوياً.")
                     else:
                         erp.report_result(
                             job_id,
@@ -625,9 +712,127 @@ def run_portal_assist(mode: str, max_jobs: int, probe_only: bool) -> None:
                                 "errorMessage": f"Portal Assist: {err}"[:900],
                             },
                         )
+                        log_fn(f"✗ تم تسجيل {internal_id} كـ failed.")
                     done += 1
+            log_fn("تم إيقاف المساعد المؤقت.")
         finally:
             ctx.close()
+
+
+def run_gui() -> None:
+    import queue
+    import threading
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    root = tk.Tk()
+    root.title("ETA Portal Assist — حل مؤقت عبر بوابة الضرائب")
+    root.geometry("780x540")
+
+    log_q: "queue.Queue[str]" = queue.Queue()
+    stop_evt = threading.Event()
+    worker_ref: dict[str, Optional[threading.Thread]] = {"t": None}
+
+    def ui_log(msg: str) -> None:
+        log_q.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def ask_manual(internal_id: str, err: str) -> str:
+        ev = threading.Event()
+        ans = {"v": "f"}
+
+        def _prompt():
+            ok = messagebox.askyesno(
+                f"توقف عند {internal_id}",
+                f"حدث توقف:\n{err[:300]}\n\n"
+                "هل أكملت الفاتورة وأرسلتها يدوياً في نافذة Chrome؟\n"
+                "• نعم = تسجيلها كمُرسلة\n"
+                "• لا = تسجيلها كـ failed",
+                parent=root,
+            )
+            ans["v"] = "s" if ok else "f"
+            ev.set()
+
+        root.after(0, _prompt)
+        ev.wait()
+        return ans["v"]
+
+    header = ttk.Frame(root)
+    header.pack(fill="x", padx=12, pady=(12, 4))
+    ttk.Label(header, text="ETA Portal Assist — بوابة الضرائب (مؤقت)", font=("Segoe UI", 13, "bold")).pack(side="right")
+    status_var = tk.StringVar(value="متوقف")
+    ttk.Label(header, textvariable=status_var, font=("Segoe UI", 10, "bold")).pack(side="left")
+
+    opts = ttk.LabelFrame(root, text="الإعدادات")
+    opts.pack(fill="x", padx=12, pady=6)
+    mode_var = tk.StringVar(value="draft")
+    ttk.Radiobutton(opts, text="حفظ كمسودات (موصى به — وقّع حتى 10 مسودات بـ PIN واحد)", variable=mode_var, value="draft").pack(anchor="e", padx=10, pady=3)
+    ttk.Radiobutton(opts, text="توقيع مباشر فاتورة بفاتورة (أنت تختار الشهادة وتدخل الـ PIN)", variable=mode_var, value="sign").pack(anchor="e", padx=10, pady=3)
+    note = ttk.Label(opts, text="تأكد إن ETA-Signing-Agent.exe متوقف قبل البدء. لا يُحفظ الباسورد أو الـ PIN.", foreground="#555", font=("Segoe UI", 9))
+    note.pack(anchor="e", padx=10, pady=(2, 6))
+
+    btns = ttk.Frame(root)
+    btns.pack(fill="x", padx=12, pady=6)
+
+    def start_job(probe_only: bool = False) -> None:
+        t = worker_ref["t"]
+        if t and t.is_alive():
+            return
+        stop_evt.clear()
+        status_var.set("جاري التشغيل..." if not probe_only else "اختبار الدخول...")
+        start_btn.config(state="disabled")
+        probe_btn.config(state="disabled")
+        stop_btn.config(state="normal")
+        mode = mode_var.get()
+
+        def _target():
+            try:
+                run_portal_assist(mode, 10 if mode == "draft" else 5, probe_only, log_fn=ui_log, stop_evt=stop_evt, ask_manual_fn=ask_manual)
+            except Exception as exc:
+                ui_log(f"✗ خطأ: {exc}")
+            finally:
+                root.after(0, lambda: (
+                    status_var.set("متوقف"),
+                    start_btn.config(state="normal"),
+                    probe_btn.config(state="normal"),
+                    stop_btn.config(state="disabled"),
+                ))
+
+        wt = threading.Thread(target=_target, daemon=True)
+        worker_ref["t"] = wt
+        wt.start()
+
+    def stop_job() -> None:
+        stop_evt.set()
+        ui_log("جاري الإيقاف...")
+
+    start_btn = ttk.Button(btns, text="بدء التشغيل", command=lambda: start_job(False))
+    start_btn.pack(side="right", padx=4)
+    probe_btn = ttk.Button(btns, text="اختبار الدخول وفحص البوابة", command=lambda: start_job(True))
+    probe_btn.pack(side="right", padx=4)
+    stop_btn = ttk.Button(btns, text="إيقاف", command=stop_job, state="disabled")
+    stop_btn.pack(side="right", padx=4)
+
+    log_frame = ttk.LabelFrame(root, text="سجل النشاط")
+    log_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+    txt = tk.Text(log_frame, wrap="word", font=("Segoe UI", 10))
+    txt.pack(fill="both", expand=True, padx=6, pady=6)
+    txt.tag_configure("rtl", justify="right")
+
+    def drain() -> None:
+        while not log_q.empty():
+            line = log_q.get_nowait()
+            txt.insert("end", line + "\n", "rtl")
+            txt.see("end")
+        root.after(200, drain)
+
+    def on_close() -> None:
+        stop_evt.set()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    ui_log("جاهز! اضغط (اختبار الدخول وفحص البوابة) أول مرة لتسجيل دخولك في Chrome.")
+    drain()
+    root.mainloop()
 
 
 def main() -> None:
@@ -635,8 +840,13 @@ def main() -> None:
     parser.add_argument("--mode", choices=["draft", "sign"], default="draft")
     parser.add_argument("--max-jobs", type=int, default=10)
     parser.add_argument("--probe", action="store_true", help="Open portal, login once, dump DOM snapshot")
-    parser.add_argument("--menu", action="store_true", help="Interactive menu")
+    parser.add_argument("--menu", action="store_true", help="Interactive CLI menu")
+    parser.add_argument("--gui", action="store_true", help="Launch clean Arabic GUI (no CMD window)")
     args = parser.parse_args()
+
+    if args.gui:
+        run_gui()
+        return
 
     mode = args.mode
     max_jobs = args.max_jobs
