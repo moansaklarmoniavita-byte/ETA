@@ -170,7 +170,7 @@ class AgentWorker(threading.Thread):
                 self.store.log_job(job_id, internal_id, "submitted", uuid, f"تم الإرسال: {uuid}")
                 self.log(f"✓ تم إرسال الفاتورة بنجاح! UUID: {uuid}")
             else:
-                err_text = str(rejected[0] if rejected else res)[:600]
+                err_text = str(rejected[0] if rejected else res)[:1000]
                 self._report_result(
                     server_url,
                     job_id,
@@ -184,7 +184,7 @@ class AgentWorker(threading.Thread):
                     },
                 )
                 self.store.log_job(job_id, internal_id, "invalid", "", err_text)
-                self.log(f"✗ رفض من ETA: {err_text[:180]}")
+                self.log(f"✗ رفض من ETA: {err_text[:600]}")
 
         except Exception as exc:
             err = str(exc)

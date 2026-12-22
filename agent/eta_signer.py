@@ -9,6 +9,7 @@ Follows Egyptian Tax Authority (ETA) SDK v1.0 serialization rules:
 """
 import base64
 import hashlib
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -255,13 +256,17 @@ class EtaApiClient:
 
     def submit_document(self, signed_document: dict) -> dict:
         token = self.get_token()
+        # Send raw UTF-8 JSON (ensure_ascii=False): requests' json= escapes Arabic
+        # chars as \uXXXX (6 ASCII chars each), which makes ETA's schema validator
+        # reject normal Arabic names (>200 escaped chars) with StringTooLong.
+        body = json.dumps({"documents": [signed_document]}, ensure_ascii=False).encode("utf-8")
         resp = requests.post(
             f"{self.api_base}/api/v1.0/documentsubmissions",
             headers={
                 "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
             },
-            json={"documents": [signed_document]},
+            data=body,
             timeout=45,
         )
         if resp.status_code not in (200, 202):
