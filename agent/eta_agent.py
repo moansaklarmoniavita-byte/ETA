@@ -27,6 +27,9 @@ from eta_signer import (
 AGENT_VERSION = "1.0.0"
 
 
+DEFAULT_SERVER_URL = "https://eta-erp.vercel.app"
+
+
 class AgentWorker(threading.Thread):
     def __init__(self, store: LocalStore, log_q: "queue.Queue[str]", status_cb):
         super().__init__(daemon=True)
@@ -262,7 +265,7 @@ class AgentApp(tk.Tk):
         form = ttk.LabelFrame(self, text="إعدادات الاتصال والتوقيع المحلي (تُشفّر بـ Windows DPAPI)")
         form.pack(fill="x", padx=12, pady=6)
 
-        self.server_var = tk.StringVar(value=self.store.get_config("server_url", ""))
+        self.server_var = tk.StringVar(value=self.store.get_config("server_url", DEFAULT_SERVER_URL) or DEFAULT_SERVER_URL)
         self.api_key_var = tk.StringVar(value="")
         self.client_id_var = tk.StringVar(value="")
         self.client_secret_var = tk.StringVar(value="")
@@ -270,7 +273,7 @@ class AgentApp(tk.Tk):
         self.mode_var = tk.StringVar(value=self.store.get_config("mode", "DRY_RUN"))
         self.env_var = tk.StringVar(value=self.store.get_config("eta_env", "production"))
         self.poll_var = tk.StringVar(value=str(self.store.get_config("poll_seconds", 8)))
-        self.cert_hint_var = tk.StringVar(value=self.store.get_config("cert_owner_hint", ""))
+        self.cert_hint_var = tk.StringVar(value=self.store.get_config("cert_owner_hint", "عبد السلام محمد محمود محمد"))
         self.dll_var = tk.StringVar(value=self.store.get_config("pkcs11_lib", "") or detect_pkcs11_library())
 
         rows = [
@@ -307,6 +310,7 @@ class AgentApp(tk.Tk):
         self.start_btn.pack(side="left", padx=4)
         self.stop_btn = ttk.Button(btns, text="إيقاف", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left", padx=4)
+        ttk.Button(btns, text="فحص التوكن", command=self._check_token).pack(side="left", padx=4)
         ttk.Label(btns, text=f"DB: {DB_PATH}", foreground="#666").pack(side="right")
 
         log_frame = ttk.LabelFrame(self, text="سجل النشاط المباشر")
@@ -359,6 +363,31 @@ class AgentApp(tk.Tk):
             self.worker.stop()
         self.start_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
+
+    def _check_token(self):
+        import os
+
+        dll = self.dll_var.get().strip() or detect_pkcs11_library()
+        if not dll or not os.path.exists(dll):
+            self.log_q.put(f"✗ ملف PKCS#11 غير موجود: {dll or '(فارغ)'}")
+            messagebox.showerror("فحص التوكن", "ملف PKCS#11 DLL غير موجود.")
+            return
+        try:
+            import pkcs11
+
+            lib = pkcs11.lib(dll)
+            slots = lib.get_slots(token_present=True)
+            if not slots:
+                self.log_q.put(f"! DLL سليم ({dll}) لكن لا يوجد USB Token موصّل حالياً.")
+                messagebox.showwarning("فحص التوكن", "ملف الدرايفر سليم، لكن ركّب الـ USB Token في اللابتوب ثم أعد المحاولة.")
+                return
+            tok = slots[0].get_token()
+            msg = f"✓ تم اكتشاف التوكن بنجاح: {tok.label} (DLL: {os.path.basename(dll)})"
+            self.log_q.put(msg)
+            messagebox.showinfo("فحص التوكن", msg)
+        except Exception as exc:
+            self.log_q.put(f"✗ خطأ فحص التوكن: {exc}")
+            messagebox.showerror("فحص التوكن", str(exc))
 
     def _drain_logs(self):
         while not self.log_q.empty():

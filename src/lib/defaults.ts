@@ -56,7 +56,7 @@ export const DEFAULT_SETTINGS: ErpSettings = {
   },
   workflow: {
     submissionMode: "queue_for_agent",
-    autoQueueImports: false,
+    autoQueueImports: true,
     maxRetries: 3,
     duplicateInternalIdGuard: true,
     requireReviewAboveAmount: 0,
