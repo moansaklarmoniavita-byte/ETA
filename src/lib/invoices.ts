@@ -79,11 +79,14 @@ function resolveIssueDateIso(issueDate?: string | null, issueTime?: string | nul
     datePart = `${yr}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
   }
 
-  // Normalize time (HH:MM, HH:MM:SS, or 10:06 AM/PM)
+  // Normalize time (HH:MM, HH:MM:SS, optional ms, or 10:06 AM/PM) — supports both "T" (datetime-local) and space separators
   let timePart = "00:00:00";
-  const timeSrc = rawT || (rawD.includes(" ") ? rawD.split(" ").slice(1).join(" ") : "");
+  const tIdx = rawD.indexOf("T");
+  const spIdx = rawD.indexOf(" ");
+  const embeddedTime = tIdx !== -1 ? rawD.slice(tIdx + 1) : spIdx !== -1 ? rawD.slice(spIdx + 1) : "";
+  const timeSrc = rawT || embeddedTime;
   if (timeSrc) {
-    const tm = timeSrc.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+    const tm = timeSrc.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(AM|PM)?$/i);
     if (tm) {
       let hh = Number(tm[1]);
       const mm = Number(tm[2]);

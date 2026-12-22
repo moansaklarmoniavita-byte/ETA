@@ -15,8 +15,9 @@ export async function POST(req: NextRequest) {
         job_type: string;
         eta_payload: Record<string, unknown>;
         internal_id: string;
+        issue_mode: string;
       }>(
-        `SELECT j.id, j.invoice_id, j.job_type, j.eta_payload, i.internal_id
+        `SELECT j.id, j.invoice_id, j.job_type, j.eta_payload, i.internal_id, i.issue_mode
          FROM workflow_jobs j
          JOIN invoices i ON i.id = j.invoice_id
          WHERE j.status = 'pending' AND j.attempts < j.max_attempts
@@ -46,6 +47,7 @@ export async function POST(req: NextRequest) {
         id: row.id,
         invoiceId: row.invoice_id,
         invoiceInternalId: row.internal_id,
+        issueMode: row.issue_mode,
         jobType: row.job_type,
         etaPayload: row.eta_payload,
       };

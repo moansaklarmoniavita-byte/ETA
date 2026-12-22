@@ -7,12 +7,14 @@ window so the user logs in once manually and completes ITIDA signing/PIN
 themselves. Never stores portal passwords, token PINs, or bypasses CAPTCHAs.
 """
 import argparse
+import calendar
 import json
 import os
 import re
 import sys
 import time
 import unicodedata
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 import requests
@@ -39,6 +41,118 @@ def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+AR_DIGITS_TO_EN = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+EN_MONTHS = (
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+MONTH_NAME_TO_NUM = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+    "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5,
+    "يونيو": 6, "يونيه": 6, "يوليو": 7, "يوليه": 7, "أغسطس": 8, "اغسطس": 8,
+    "سبتمبر": 9, "أكتوبر": 10, "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
+}
+_NORM_MONTH_MAP = {norm_ar(k): v for k, v in MONTH_NAME_TO_NUM.items()}
+
+
+def _ascii_digits(text: str) -> str:
+    return str(text or "").translate(AR_DIGITS_TO_EN)
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    """Return the last date of (year, month) matching weekday (Mon=0..Sun=6)."""
+    d = date(year, month, calendar.monthrange(year, month)[1])
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _cairo_tz_for_utc(dt_utc: datetime) -> timezone:
+    """Return Africa/Cairo fixed-offset tzinfo without requiring Windows tzdata."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        off = dt_utc.astimezone(ZoneInfo("Africa/Cairo")).utcoffset()
+        if off is not None:
+            return timezone(off)
+    except Exception:
+        pass
+    # Egypt Law No. 24/2023 DST rule:
+    # Starts last Friday of April 00:00 (+02:00) -> prev Thursday 22:00 UTC
+    # Ends last Thursday of October 24:00 (+03:00) -> last Thursday 21:00 UTC
+    yr = dt_utc.year
+    start_d = _last_weekday_of_month(yr, 4, 4) - timedelta(days=1)
+    start_utc = datetime(start_d.year, start_d.month, start_d.day, 22, 0, tzinfo=timezone.utc)
+    end_d = _last_weekday_of_month(yr, 10, 3)
+    end_utc = datetime(end_d.year, end_d.month, end_d.day, 21, 0, tzinfo=timezone.utc)
+    return timezone(timedelta(hours=3 if start_utc <= dt_utc < end_utc else 2))
+
+
+def parse_iso_to_cairo(iso_str: str) -> datetime:
+    """Parse an ISO-8601 dateTimeIssued string (UTC default) into Africa/Cairo time."""
+    raw = str(iso_str or "").strip()
+    if not raw:
+        raise ValueError("قيمة dateTimeIssued فارغة.")
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    return dt_utc.astimezone(_cairo_tz_for_utc(dt_utc))
+
+
+def _parse_month_year_text(text: str) -> Optional[tuple[int, int]]:
+    s = norm_ar(_ascii_digits(text))
+    yr_m = re.search(r"\b(20\d{2}|19\d{2})\b", s)
+    if not yr_m:
+        return None
+    year = int(yr_m.group(1))
+    for name, num in sorted(_NORM_MONTH_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if name in s:
+            return year, num
+    return None
+
+
+def _parse_portal_date(text: str) -> Optional[date]:
+    """Parse portal DD/MM/YYYY (or YYYY-MM-DD / named month) date string."""
+    raw = _ascii_digits(text).strip()
+    m = re.match(r"^(\d{4})[/\-\.](\d{1,2})[/\-\.](\d{1,2})$", raw)
+    if m:
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = re.match(r"^(\d{1,2})[/\-\.](\d{1,2})[/\-\.](\d{2,4})$", raw)
+    if m:
+        d, mo, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if yr < 100:
+            yr += 2000
+        try:
+            return date(yr, mo, d)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_portal_time(text: str) -> Optional[tuple[int, int]]:
+    """Parse portal '8:56 pm' / '10:26 am' / '10:26' into (hour24, minute)."""
+    s = _ascii_digits(text).strip()
+    m = re.search(r"(?<!\d)(\d{1,2})\s*:\s*(\d{2})(?:\s*:\s*\d{2})?\s*(AM|PM|ص|م)?", s, re.IGNORECASE)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    ap = (m.group(3) or "").upper()
+    if ap in ("PM", "م") and hh < 12:
+        hh += 12
+    elif ap in ("AM", "ص") and hh == 12:
+        hh = 0
+    return (hh, mm) if 0 <= hh <= 23 and 0 <= mm <= 59 else None
+
+
 def dump_debug(page: Page, stage: str, err: str) -> None:
     try:
         snapshot = page.evaluate(
@@ -47,18 +161,31 @@ def dump_debug(page: Page, stage: str, err: str) -> None:
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
                 };
+                const labelFor = (el) => {
+                    const p = el.closest(".columnBasicInfo, .ms-TextField, .ms-DatePicker, .ms-ComboBox, .ms-Dropdown");
+                    if (p) {
+                        const l = p.querySelector(".labelTxt, label");
+                        if (l) return (l.innerText || "").trim().slice(0, 60);
+                    }
+                    return "";
+                };
                 const pick = (sel) => Array.from(document.querySelectorAll(sel))
                     .filter(vis)
-                    .slice(0, 60)
+                    .slice(0, 80)
                     .map(el => ({
                         tag: el.tagName.toLowerCase(),
+                        type: el.getAttribute("type") || "",
                         text: (el.innerText || el.textContent || "").trim().slice(0, 80),
+                        value: (el.value !== undefined && el.value !== null ? String(el.value) : "").slice(0, 80),
+                        label: labelFor(el),
                         placeholder: el.getAttribute("placeholder") || "",
                         aria: el.getAttribute("aria-label") || "",
                         role: el.getAttribute("role") || "",
                         id: el.id || "",
                         name: el.getAttribute("name") || "",
-                        cls: (typeof el.className === "string" ? el.className : "").slice(0, 60),
+                        readonly: el.hasAttribute("readonly"),
+                        disabled: el.hasAttribute("disabled") || el.classList.contains("is-disabled"),
+                        cls: (typeof el.className === "string" ? el.className : "").slice(0, 80),
                     }));
                 return {
                     url: location.href,
@@ -66,6 +193,7 @@ def dump_debug(page: Page, stage: str, err: str) -> None:
                     buttons: pick("button, [role='button']"),
                     inputs: pick("input, textarea, select"),
                     combos: pick("[role='combobox'], .ms-Dropdown, .ms-ComboBox"),
+                    datepickers: pick(".ms-DatePicker, .basicInfoTimePicker, .ant-picker"),
                 };
             }"""
         )
@@ -444,7 +572,291 @@ def _dismiss_teaching_bubble(page: Page) -> None:
         pass
 
 
-def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
+def _get_issue_date_row(page: Page):
+    """Locate ONLY the 'تاريخ الإصدار *' columnBasicInfo block in Step 1.
+
+    Explicitly excludes 'تاريخ تسليم الخدمة' (.ServiceDeliverydateIssued) so it is never modified.
+    """
+    panel = page.locator("div.wizardPivotPanel[aria-labelledby='wizard_BasicInfo']").first
+    if panel.count() == 0 or not panel.is_visible():
+        panel = page.locator("[role='tabpanel'][aria-labelledby='wizard_BasicInfo']").first
+    scope = panel if (panel.count() > 0 and panel.is_visible()) else page
+
+    # Primary: the columnBasicInfo containing .basicInfoTimePicker or .ms-DatePicker.dateIssued
+    row = scope.locator("div.columnBasicInfo").filter(
+        has=scope.locator(".basicInfoTimePicker, .ms-DatePicker.dateIssued")
+    ).first
+    if row.count() == 0 or not row.is_visible():
+        row = scope.locator("div.columnBasicInfo").filter(
+            has_text=re.compile(r"تاريخ\s*الإصدار|تاريخ\s*الاصدار")
+        ).first
+    row.wait_for(state="visible", timeout=15000)
+
+    # Hard safety guard: never accidentally operate on Service Delivery Date
+    if row.locator(".ServiceDeliverydateIssued").count() > 0:
+        raise RuntimeError("تم إيقاف التعديل كإجراء أمان: العنصر المحدد يحتوي على «تاريخ تسليم الخدمة».")
+    return row
+
+
+def _ensure_issue_date_editable(row) -> None:
+    """Click 'تعديل' on the 'تاريخ الإصدار' row if it is currently set to 'تلقائى'."""
+    date_combo = row.locator(".ms-DatePicker.dateIssued [role='combobox']").first
+    time_inp = row.locator(".basicInfoTimePicker .ant-picker-input input").first
+    if date_combo.count() > 0 and date_combo.is_visible() and time_inp.count() > 0 and time_inp.is_visible():
+        return
+
+    edit_btn = row.locator(".overrideButton button, button").filter(has_text="تعديل").first
+    if edit_btn.count() == 0 or not edit_btn.is_visible():
+        raise RuntimeError("تعذر العثور على زر «تعديل» بجانب «تاريخ الإصدار».")
+    edit_btn.scroll_into_view_if_needed()
+    edit_btn.click()
+
+    date_combo.wait_for(state="visible", timeout=10000)
+    time_inp.wait_for(state="visible", timeout=10000)
+    time.sleep(0.3)
+
+
+def _select_eta_issue_date(page: Page, date_combo, target_date: date, log_fn=log) -> str:
+    """Pick target_date in ETA's live Fluent UI .ms-DatePicker.dateIssued combobox calendar."""
+    cur_text = (date_combo.inner_text() or "").strip()
+    if _parse_portal_date(cur_text) == target_date:
+        log_fn(f"  ✓ تاريخ الإصدار مطابق بالفعل: {cur_text}")
+        return cur_text
+
+    date_combo.scroll_into_view_if_needed()
+    date_combo.click()
+    time.sleep(0.45)
+
+    # Fluent UI attaches the open callout ID via aria-owns on the combobox
+    callout_id = (date_combo.get_attribute("aria-owns") or "").strip()
+    if callout_id:
+        cal = page.locator(f"[id='{callout_id}']").first
+    else:
+        cal = page.locator(".ms-Layer .ms-Callout-main").last
+    cal.wait_for(state="visible", timeout=6000)
+
+    def _read_header() -> tuple[int, int]:
+        for sel in ("[class*='monthAndYear']", "[class*='currentMonth']", "[class*='header']"):
+            hdr = cal.locator(sel).first
+            if hdr.count() > 0:
+                parsed = _parse_month_year_text(hdr.inner_text())
+                if parsed:
+                    return parsed
+        parsed = _parse_month_year_text(cal.inner_text())
+        if not parsed:
+            raise RuntimeError("تعذر قراءة الشهر والسنة داخل تقويم «تاريخ الإصدار».")
+        return parsed
+
+    def _click_month_nav(direction: str) -> None:
+        if direction == "prev":
+            candidates = [
+                "button[aria-label*='Previous']",
+                "button[aria-label*='السابق']",
+                "button[title*='Previous']",
+                "button[title*='السابق']",
+                "button.ms-DatePicker-prevMonth",
+            ]
+            fallback_idx = 0
+        else:
+            candidates = [
+                "button[aria-label*='Next']",
+                "button[aria-label*='التالي']",
+                "button[title*='Next']",
+                "button[title*='التالي']",
+                "button.ms-DatePicker-nextMonth",
+            ]
+            fallback_idx = 1
+
+        btn = None
+        for sel in candidates:
+            loc = cal.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                btn = loc
+                break
+        if btn is None:
+            btn = cal.locator("button").nth(fallback_idx)
+        btn.wait_for(state="visible", timeout=4000)
+        if btn.is_disabled():
+            raise RuntimeError(
+                f"تقويم بوابة الضرائب يمنع الانتقال {'للشهر السابق' if direction == 'prev' else 'للشهر التالي'} "
+                f"للوصول إلى {target_date.strftime('%Y-%m')}."
+            )
+        btn.click()
+        time.sleep(0.3)
+
+    cur_y, cur_m = _read_header()
+    for _ in range(36):
+        diff = (target_date.year - cur_y) * 12 + (target_date.month - cur_m)
+        if diff == 0:
+            break
+        direction = "prev" if diff < 0 else "next"
+        _click_month_nav(direction)
+        nxt_y, nxt_m = _read_header()
+        if (nxt_y, nxt_m) == (cur_y, cur_m):
+            raise RuntimeError(
+                f"توقف تقويم البوابة عند {cur_y:04d}-{cur_m:02d} ولا يستجيب للتنقل إلى {target_date.strftime('%Y-%m')}."
+            )
+        cur_y, cur_m = nxt_y, nxt_m
+    else:
+        raise RuntimeError(f"تجاوز حد التنقل في تقويم البوابة للوصول إلى {target_date.isoformat()}.")
+
+    month_name = EN_MONTHS[target_date.month]
+    day_str = str(target_date.day)
+    day_pat_a = re.compile(rf"\b{day_str}\b.*\b{month_name}\b", re.IGNORECASE)
+    day_pat_b = re.compile(rf"\b{month_name}\b.*\b{day_str}\b", re.IGNORECASE)
+
+    day_btn = None
+    all_btns = cal.locator("td[class*='dayWrapper'] button, button[aria-label]")
+    cnt = all_btns.count()
+    # 1. Exact aria-label match containing day & English month name (live-verified format)
+    for i in range(cnt):
+        b = all_btns.nth(i)
+        try:
+            if not b.is_visible():
+                continue
+            aria = b.get_attribute("aria-label") or ""
+            if aria and (day_pat_a.search(aria) or day_pat_b.search(aria)):
+                day_btn = b
+                break
+        except Exception:
+            continue
+
+    # 2. Fallback: dayWrapper button with matching day number (excluding outside-month cells)
+    if day_btn is None:
+        cells = cal.locator("td[class*='dayWrapper'] button")
+        for i in range(cells.count()):
+            b = cells.nth(i)
+            try:
+                if not b.is_visible():
+                    continue
+                if _ascii_digits((b.inner_text() or "").strip()) != day_str:
+                    continue
+                outside = b.evaluate(
+                    "el => /outside/i.test((el.className || '') + ' ' + (el.closest('td')?.className || ''))"
+                )
+                if not outside:
+                    day_btn = b
+                    break
+            except Exception:
+                continue
+
+    if day_btn is None:
+        raise RuntimeError(f"لم يُعثر على اليوم {target_date.isoformat()} داخل تقويم البوابة.")
+
+    is_disabled = day_btn.evaluate(
+        """el => {
+            const cls = (el.className || '') + ' ' + (el.closest('td')?.className || '');
+            return !!el.disabled || el.getAttribute('aria-disabled') === 'true' || /disabled/i.test(cls);
+        }"""
+    )
+    if is_disabled:
+        raise RuntimeError(
+            f"بوابة الضرائب تمنع اختيار التاريخ {target_date.isoformat()} (مقفول في التقويم)."
+        )
+
+    day_btn.click()
+    time.sleep(0.45)
+
+    after_text = (date_combo.inner_text() or "").strip()
+    if _parse_portal_date(after_text) != target_date:
+        raise RuntimeError(
+            f"تاريخ الإصدار لم يثبت بعد الاختيار (المطلوب {target_date.strftime('%d/%m/%Y')}، الظاهر {after_text!r})."
+        )
+    log_fn(f"  ✓ تم ضبط تاريخ الإصدار: {after_text}")
+    return after_text
+
+
+def _select_eta_issue_time(page: Page, row, target_dt: datetime, log_fn=log) -> str:
+    """Pick exact hour/minute/AM-PM in ETA's live Ant Design .basicInfoTimePicker .ant-picker."""
+    time_inp = row.locator(".basicInfoTimePicker .ant-picker-input input").first
+    time_inp.wait_for(state="visible", timeout=10000)
+
+    cur_val = (time_inp.input_value() or "").strip()
+    if _parse_portal_time(cur_val) == (target_dt.hour, target_dt.minute):
+        log_fn(f"  ✓ وقت الإصدار مطابق بالفعل: {cur_val}")
+        return cur_val
+
+    dropdown = page.locator(".ant-picker-dropdown:not(.ant-picker-dropdown-hidden)").last
+    opened = False
+    for trig in (time_inp, row.locator(".basicInfoTimePicker .ant-picker").first):
+        try:
+            trig.scroll_into_view_if_needed()
+            trig.click()
+            dropdown.wait_for(state="visible", timeout=4000)
+            opened = True
+            break
+        except Exception:
+            continue
+    if not opened:
+        raise RuntimeError("تعذر فتح قائمة اختيار وقت الإصدار (.ant-picker-dropdown).")
+
+    cols = dropdown.locator("ul.ant-picker-time-panel-column")
+    if cols.count() < 3:
+        raise RuntimeError(f"هيكل قائمة الوقت غير متوقع (عدد الأعمدة: {cols.count()}، المتوقع 3).")
+
+    h12 = target_dt.hour % 12 or 12
+    period = "PM" if target_dt.hour >= 12 else "AM"
+
+    def _pick_col(col_idx: int, want_values: list[str], label_ar: str) -> None:
+        col = cols.nth(col_idx)
+        cells = col.locator("li.ant-picker-time-panel-cell")
+        cnt = cells.count()
+        for want in want_values:
+            want_up = want.upper()
+            for i in range(cnt):
+                cell = cells.nth(i)
+                inner = cell.locator(".ant-picker-time-panel-cell-inner").first
+                txt = (inner.inner_text() or "").strip().upper()
+                if txt == want_up:
+                    cls = cell.get_attribute("class") or ""
+                    if "disabled" in cls.lower():
+                        raise RuntimeError(f"بوابة الضرائب تمنع اختيار {label_ar} ({want}).")
+                    inner.scroll_into_view_if_needed()
+                    inner.click()
+                    time.sleep(0.15)
+                    return
+        raise RuntimeError(f"لم يُعثر على قيمة {label_ar} ({want_values[0]}) داخل قائمة الوقت.")
+
+    _pick_col(0, [f"{h12:02d}", str(h12)], "الساعة")
+    _pick_col(1, [f"{target_dt.minute:02d}", str(target_dt.minute)], "الدقيقة")
+    _pick_col(2, [period], "الفترة (AM/PM)")
+
+    ok_btn = dropdown.locator(".ant-picker-ok button").first
+    ok_btn.wait_for(state="visible", timeout=4000)
+    ok_btn.click()
+    time.sleep(0.4)
+
+    after_val = (time_inp.input_value() or "").strip()
+    if _parse_portal_time(after_val) != (target_dt.hour, target_dt.minute):
+        raise RuntimeError(
+            f"وقت الإصدار لم يثبت بعد الاختيار (المطلوب {h12:02d}:{target_dt.minute:02d} {period.lower()}، الظاهر {after_val!r})."
+        )
+    log_fn(f"  ✓ تم ضبط وقت الإصدار: {after_val}")
+    return after_val
+
+
+def set_issue_datetime_step1(page: Page, date_time_issued_iso: str, log_fn=log) -> datetime:
+    """Apply Excel/manual issuance date & time ONLY to 'تاريخ الإصدار *' (leaves 'تاريخ تسليم الخدمة' untouched)."""
+    target_cairo = parse_iso_to_cairo(date_time_issued_iso)
+    log_fn(
+        f"  تطبيق تاريخ ووقت الإصدار (من الإكسيل): "
+        f"{target_cairo.strftime('%d/%m/%Y %I:%M %p').lower()} بتوقيت القاهرة "
+        f"(تاريخ تسليم الخدمة بدون تعديل)"
+    )
+    row = _get_issue_date_row(page)
+    _ensure_issue_date_editable(row)
+    date_combo = row.locator(".ms-DatePicker.dateIssued [role='combobox']").first
+    _select_eta_issue_date(page, date_combo, target_cairo.date(), log_fn=log_fn)
+    _select_eta_issue_time(page, row, target_cairo, log_fn=log_fn)
+    return target_cairo
+
+
+def start_new_simple_invoice_v1(
+    page: Page,
+    doc: Optional[dict] = None,
+    issue_mode: Optional[str] = None,
+    log_fn=log,
+) -> Optional[datetime]:
     log_fn("1/4 فتح وثيقة جديدة (فاتورة v1.0 بسيطة)...")
     already_ready = False
     try:
@@ -493,10 +905,38 @@ def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
     page.locator("button#wizard_BasicInfo[role='tab']").first.wait_for(state="visible", timeout=25000)
     time.sleep(0.8)
 
-    # Step 1: leave internalID & issueDate as auto per user workflow, click استمر
+    # Step 1: leave internalID & Service Delivery Date untouched; strictly apply Excel/manual issue date & time
+    target_cairo: Optional[datetime] = None
+    dt_iso = str((doc or {}).get("dateTimeIssued") or "").strip()
+    mode_norm = str(issue_mode or "").strip().lower()
+    if mode_norm == "auto":
+        log_fn("  تاريخ الإصدار مضبوط تلقائي (auto) — سيتم ترك تاريخ البوابة الافتراضي.")
+    elif dt_iso:
+        target_cairo = set_issue_datetime_step1(page, dt_iso, log_fn=log_fn)
+    elif mode_norm == "manual":
+        raise RuntimeError("الفاتورة مضبوطة بتاريخ يدوي (manual) لكن dateTimeIssued فارغ في الطلب.")
+
     _click_wizard_continue(page)
-    page.locator("div.receiver .edit_address button.ms-pencilIcon").first.wait_for(state="visible", timeout=20000)
+    try:
+        page.locator("div.receiver .edit_address button.ms-pencilIcon").first.wait_for(state="visible", timeout=20000)
+    except Exception:
+        err_msgs = []
+        for sel in (".ms-TextField-errorMessage", "[role='alert']", ".ms-MessageBar-text"):
+            loc = page.locator(sel)
+            for i in range(min(loc.count(), 5)):
+                try:
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        t = (el.inner_text() or "").strip()
+                        if t:
+                            err_msgs.append(t)
+                except Exception:
+                    continue
+        if err_msgs:
+            raise RuntimeError(f"رفضت البوابة الانتقال من الخطوة 1: {' | '.join(err_msgs)[:400]}")
+        raise
     time.sleep(0.6)
+    return target_cairo
 
 
 def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
@@ -731,13 +1171,467 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
     time.sleep(0.8)
 
 
-def finalize_step(page: Page, mode: str, internal_id: str, log_fn=log) -> tuple[str, str]:
-    """Return (eta_status, message)."""
+def _clean_text(text: Any) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(text or "")).strip())
+
+
+def _to_float(val: Any) -> float:
+    try:
+        return float(val) if val is not None and val != "" else 0.0
+    except Exception:
+        return 0.0
+
+
+def _line_sort_key(line: dict) -> tuple:
+    code = str(line.get("itemCode") or "").strip().upper()
+    utype = str(line.get("unitType") or "").strip().upper()
+    price = round(_to_float((line.get("unitValue") or {}).get("amountEGP")), 3)
+    qty = round(_to_float(line.get("quantity")), 4)
+    return (code, utype, price, qty)
+
+
+def compare_draft_with_expected(
+    actual_doc: dict,
+    expected_doc: dict,
+    issue_mode: Optional[str] = None,
+) -> dict[str, list[str]]:
+    """Compare an ETA draft document JSON against the expected Excel-derived etaPayload.
+
+    Returns dict of mismatches grouped by wizard step: {'step1': [...], 'step2': [...], 'step3': [...]}.
+    Never compares Service Delivery Date or portal-auto internalID.
+    """
+    mismatches: dict[str, list[str]] = {"step1": [], "step2": [], "step3": []}
+
+    # --- Step 1: Issuance Date & Time (only when Excel/manual date is expected) ---
+    exp_dt_iso = str((expected_doc or {}).get("dateTimeIssued") or "").strip()
+    if str(issue_mode or "").strip().lower() != "auto" and exp_dt_iso:
+        act_dt_iso = str((actual_doc or {}).get("dateTimeIssued") or "").strip()
+        if not act_dt_iso:
+            mismatches["step1"].append(f"تاريخ الإصدار فارغ (المطلوب {exp_dt_iso})")
+        else:
+            try:
+                exp_dt = parse_iso_to_cairo(exp_dt_iso)
+                act_dt = parse_iso_to_cairo(act_dt_iso)
+                if abs((exp_dt - act_dt).total_seconds()) > 60:
+                    mismatches["step1"].append(
+                        f"تاريخ/وقت الإصدار ({act_dt.strftime('%d/%m/%Y %I:%M %p').lower()} "
+                        f"≠ {exp_dt.strftime('%d/%m/%Y %I:%M %p').lower()})"
+                    )
+            except Exception as exc:
+                mismatches["step1"].append(f"تعذر مقارنة تاريخ الإصدار ({exc})")
+
+    # --- Step 2: Buyer & Address ---
+    exp_recv = (expected_doc or {}).get("receiver") or {}
+    act_recv = (actual_doc or {}).get("receiver") or {}
+
+    exp_type = str(exp_recv.get("type") or "P").strip().upper()
+    act_type = str(act_recv.get("type") or "").strip().upper()
+    if act_type != exp_type:
+        mismatches["step2"].append(f"نوع المشتري ({act_type or 'فارغ'} ≠ {exp_type})")
+
+    exp_name = _clean_text(exp_recv.get("name"))
+    act_name = _clean_text(act_recv.get("name"))
+    if exp_name and act_name != exp_name:
+        mismatches["step2"].append(f"اسم المشتري ({act_name or 'فارغ'} ≠ {exp_name})")
+
+    exp_id = _ascii_digits(_clean_text(exp_recv.get("id")))
+    act_id = _ascii_digits(_clean_text(act_recv.get("id")))
+    if exp_id != act_id:
+        mismatches["step2"].append(f"رقم الهوية/التسجيل ({act_id or 'فارغ'} ≠ {exp_id or 'فارغ'})")
+
+    exp_addr = exp_recv.get("address") or {}
+    act_addr = act_recv.get("address") or {}
+
+    exp_country = str(exp_addr.get("country") or "EG").strip().upper()
+    act_country = str(act_addr.get("country") or "").strip().upper()
+    if act_country != exp_country:
+        mismatches["step2"].append(f"الدولة ({act_country or 'فارغ'} ≠ {exp_country})")
+
+    for field_key, label_ar in (
+        ("governate", "المحافظة"),
+        ("regionCity", "المدينة/القسم"),
+        ("street", "الشارع"),
+    ):
+        ev = _clean_text(exp_addr.get(field_key))
+        av = _clean_text(act_addr.get(field_key))
+        if ev and norm_ar(av) != norm_ar(ev):
+            mismatches["step2"].append(f"{label_ar} ({av or 'فارغ'} ≠ {ev})")
+
+    exp_bldg = _ascii_digits(_clean_text(exp_addr.get("buildingNumber")))
+    act_bldg = _ascii_digits(_clean_text(act_addr.get("buildingNumber")))
+    if exp_bldg and act_bldg != exp_bldg:
+        mismatches["step2"].append(f"رقم المبنى ({act_bldg or 'فارغ'} ≠ {exp_bldg})")
+
+    # --- Step 3: Lines & Totals ---
+    exp_lines = sorted((expected_doc or {}).get("invoiceLines") or [], key=_line_sort_key)
+    act_lines = sorted((actual_doc or {}).get("invoiceLines") or [], key=_line_sort_key)
+    if len(act_lines) != len(exp_lines):
+        mismatches["step3"].append(f"عدد البنود ({len(act_lines)} ≠ {len(exp_lines)})")
+    else:
+        for idx, (al, el) in enumerate(zip(act_lines, exp_lines), start=1):
+            a_type = str(al.get("itemType") or "").strip().upper()
+            e_type = str(el.get("itemType") or "EGS").strip().upper()
+            if a_type != e_type:
+                mismatches["step3"].append(f"بند {idx}: نوع الكود ({a_type} ≠ {e_type})")
+
+            a_code = str(al.get("itemCode") or "").strip().upper()
+            e_code = str(el.get("itemCode") or "").strip().upper()
+            if a_code != e_code:
+                mismatches["step3"].append(f"بند {idx}: كود الصنف ({a_code} ≠ {e_code})")
+
+            a_unit = str(al.get("unitType") or "").strip().upper()
+            e_unit = str(el.get("unitType") or "EA").strip().upper()
+            if a_unit != e_unit:
+                mismatches["step3"].append(f"بند {idx}: نوع الوحدة ({a_unit} ≠ {e_unit})")
+
+            a_qty = _to_float(al.get("quantity"))
+            e_qty = _to_float(el.get("quantity"))
+            if abs(a_qty - e_qty) > 0.001:
+                mismatches["step3"].append(f"بند {idx}: الكمية ({a_qty} ≠ {e_qty})")
+
+            a_price = _to_float((al.get("unitValue") or {}).get("amountEGP"))
+            e_price = _to_float((el.get("unitValue") or {}).get("amountEGP"))
+            if abs(a_price - e_price) > 0.01:
+                mismatches["step3"].append(f"بند {idx}: السعر ({a_price} ≠ {e_price})")
+
+            a_disc = _to_float((al.get("discount") or {}).get("rate"))
+            e_disc = _to_float((el.get("discount") or {}).get("rate"))
+            if abs(a_disc - e_disc) > 0.01:
+                mismatches["step3"].append(f"بند {idx}: الخصم% ({a_disc} ≠ {e_disc})")
+
+            def _tax_sig(items):
+                return sorted(
+                    (
+                        str(t.get("taxType") or "").strip().upper(),
+                        str(t.get("subType") or "").strip().upper(),
+                        round(_to_float(t.get("rate")), 2),
+                    )
+                    for t in (items or [])
+                )
+
+            a_tax = _tax_sig(al.get("taxableItems"))
+            e_tax = _tax_sig(el.get("taxableItems"))
+            if a_tax != e_tax:
+                mismatches["step3"].append(f"بند {idx}: الضرائب ({a_tax} ≠ {e_tax})")
+
+    exp_total = _to_float((expected_doc or {}).get("totalAmount"))
+    act_total = _to_float((actual_doc or {}).get("totalAmount"))
+    if exp_total > 0 and abs(act_total - exp_total) > 0.05 and not mismatches["step3"]:
+        mismatches["step3"].append(f"الإجمالي النهائي ({act_total:.2f} ≠ {exp_total:.2f})")
+
+    return mismatches
+
+
+def _close_submission_page(page: Page) -> None:
+    """Exit /documentSubmission cleanly via 'إغلاق' back to /newDocument."""
+    try:
+        close_btn = page.locator("button").filter(has_text=re.compile(r"^\s*إغلاق\s*$")).first
+        if close_btn.count() > 0 and close_btn.is_visible():
+            close_btn.click()
+            time.sleep(0.8)
+            # Handle optional confirm/discard dialog if one appears
+            for lbl in ("تجاهل", "مغادرة", "نعم", "تأكيد"):
+                dlg_btn = page.locator(".ms-Dialog button, [role='dialog'] button").filter(has_text=lbl).first
+                if dlg_btn.count() > 0 and dlg_btn.is_visible():
+                    dlg_btn.click()
+                    time.sleep(0.6)
+                    break
+    except Exception:
+        pass
+    if "/newdocument" not in (page.url or "").lower():
+        _safe_goto(page, f"{PORTAL_BASE}/newDocument")
+        time.sleep(1.0)
+
+
+def _open_drafts_tab(page: Page) -> list[dict]:
+    """Open /newDocument -> 'مسودة' tab and return page 1 items from GET /api/v1/documents/drafts."""
+    _safe_goto(page, f"{PORTAL_BASE}/newDocument")
+    if _is_login_url(page.url):
+        wait_for_login(page)
+        _safe_goto(page, f"{PORTAL_BASE}/newDocument")
+    _ensure_arabic(page)
+
+    draft_tab = page.locator("button[role='tab'].ms-Pivot-link, button[role='tab']").filter(has_text="مسودة").first
+    draft_tab.wait_for(state="visible", timeout=20000)
+
+    def _is_draft_list_resp(r) -> bool:
+        base = r.url.split("?", 1)[0].rstrip("/")
+        return r.request.method == "GET" and base.endswith("/api/v1/documents/drafts")
+
+    # If tab was somehow already selected, bounce via another tab so the list GET definitely fires
+    if draft_tab.get_attribute("aria-selected") == "true":
+        other_tab = page.locator("button[role='tab'].ms-Pivot-link").filter(has_text="وثيقة جديدة").first
+        if other_tab.count() > 0 and other_tab.is_visible():
+            other_tab.click()
+            time.sleep(0.4)
+
+    with page.expect_response(_is_draft_list_resp, timeout=20000) as resp_info:
+        draft_tab.click()
+    resp = resp_info.value
+    if not resp.ok:
+        raise RuntimeError(f"فشل تحميل قائمة المسودات (HTTP {resp.status}).")
+    data = resp.json()
+    time.sleep(0.5)
+    return list((data or {}).get("result") or [])
+
+
+def _advance_drafts_page(page: Page, next_page_num: int) -> Optional[list[dict]]:
+    """Move to the next page in the Drafts Fluent UI table and return its JSON items."""
+    def _is_draft_list_resp(r) -> bool:
+        base = r.url.split("?", 1)[0].rstrip("/")
+        return r.request.method == "GET" and base.endswith("/api/v1/documents/drafts")
+
+    target_btn = None
+    # 1. Explicit numbered page button (live table renders buttons 1, 2, ...)
+    num_btn = page.locator("button").filter(has_text=re.compile(rf"^\s*{next_page_num}\s*$")).first
+    if num_btn.count() > 0 and num_btn.is_visible() and not num_btn.is_disabled():
+        target_btn = num_btn
+    else:
+        for sel in (
+            "button[aria-label*='Next']:not([disabled])",
+            "button[aria-label*='التالي']:not([disabled])",
+            "button[aria-label*='التالية']:not([disabled])",
+            "button[title*='Next']:not([disabled])",
+            "button[title*='التالي']:not([disabled])",
+        ):
+            loc = page.locator(sel).first
+            if loc.count() > 0 and loc.is_visible():
+                target_btn = loc
+                break
+
+    if target_btn is None:
+        return None
+
+    with page.expect_response(_is_draft_list_resp, timeout=15000) as resp_info:
+        target_btn.click()
+    resp = resp_info.value
+    if not resp.ok:
+        return None
+    time.sleep(0.45)
+    return list((resp.json() or {}).get("result") or [])
+
+
+def _find_and_open_draft(
+    page: Page,
+    draft_id: str,
+    portal_internal_id: str,
+    max_pages: int = 20,
+) -> tuple[str, dict]:
+    """Locate draft on Drafts tab by draft_id (or portal_internal_id), open it, and return (matched_id, actual_doc)."""
+    items = _open_drafts_tab(page)
+    want_id = str(draft_id or "").strip()
+    want_iid = str(portal_internal_id or "").strip()
+
+    for page_num in range(1, max_pages + 1):
+        matched_item = None
+        for it in items:
+            if want_id and str(it.get("id") or "") == want_id:
+                matched_item = it
+                break
+        if matched_item is None and want_iid:
+            for it in items:
+                if str(it.get("internalId") or "") == want_iid:
+                    matched_item = it
+                    break
+
+        if matched_item is not None:
+            matched_id = str(matched_item.get("id") or want_id)
+            row_iid = str(matched_item.get("internalId") or want_iid)
+            iid_btn = page.locator(
+                ".ms-DetailsRow span[data-selection-disabled='true'] button, .ms-DetailsRow button"
+            ).filter(has_text=re.compile(rf"^\s*{re.escape(row_iid)}\s*$")).first
+            iid_btn.wait_for(state="visible", timeout=10000)
+
+            with page.expect_response(
+                lambda r: r.request.method == "GET" and f"/api/v1/documents/drafts/{matched_id}" in r.url,
+                timeout=20000,
+            ) as resp_info:
+                iid_btn.click()
+            resp = resp_info.value
+            if not resp.ok:
+                raise RuntimeError(f"تعذر قراءة تفاصيل المسودة #{matched_id} (HTTP {resp.status}).")
+            payload = resp.json()
+            actual_doc = payload.get("document") if isinstance(payload, dict) and isinstance(payload.get("document"), dict) else payload
+            page.wait_for_url("**/documentSubmission**", timeout=20000)
+            page.locator("button#wizard_BasicInfo[role='tab']").first.wait_for(state="visible", timeout=20000)
+            time.sleep(0.6)
+            return matched_id, (actual_doc or {})
+
+        nxt_items = _advance_drafts_page(page, page_num + 1)
+        if not nxt_items:
+            break
+        items = nxt_items
+
+    raise RuntimeError(f"لم يُعثر على المسودة (#{want_id or '?'} / داخلي {want_iid or '?'}) في قائمة المسودات.")
+
+
+def _clear_all_line_items(page: Page, log_fn=log) -> None:
+    """Delete all existing line item rows inside Step 3 (.documentSubmission_lineItems)."""
+    items_section = page.locator("div.documentSubmission_lineItems").first
+    items_section.wait_for(state="visible", timeout=15000)
+    rows = items_section.locator(".ms-DetailsRow")
+    initial = rows.count()
+    if initial == 0:
+        return
+    log_fn(f"  حذف {initial} بند قديم لإعادة إضافتهم بالبيانات الصحيحة...")
+    for _ in range(initial + 3):
+        cur = rows.count()
+        if cur == 0:
+            break
+        del_btn = rows.first.locator("button:has(i[data-icon-name='Delete'])").first
+        del_btn.wait_for(state="visible", timeout=8000)
+        del_btn.scroll_into_view_if_needed()
+        del_btn.click()
+        time.sleep(0.4)
+        # Handle optional delete confirmation dialog if ETA shows one
+        for lbl in ("حذف", "نعم", "تأكيد", "Delete", "Yes"):
+            dlg_btn = page.locator(".ms-Dialog button, [role='dialog'] button").filter(has_text=lbl).first
+            if dlg_btn.count() > 0 and dlg_btn.is_visible():
+                dlg_btn.click()
+                time.sleep(0.4)
+                break
+        deadline = time.time() + 6
+        while time.time() < deadline and rows.count() >= cur:
+            time.sleep(0.2)
+    if rows.count() != 0:
+        raise RuntimeError(f"تعذر حذف كل البنود القديمة (تبقى {rows.count()} بند).")
+
+
+def _apply_draft_fixes_and_save(
+    page: Page,
+    internal_id: str,
+    expected_doc: dict,
+    mismatches: dict[str, list[str]],
+    issue_mode: Optional[str],
+    log_fn=log,
+) -> tuple[str, dict[str, str]]:
+    """Apply targeted fixes only to wizard steps with mismatches, then save the draft."""
+    # Step 1 (currently active right after opening the draft)
+    if mismatches["step1"]:
+        log_fn(f"  تصحيح الخطوة 1 (تاريخ/وقت الإصدار)...")
+        set_issue_datetime_step1(page, str(expected_doc.get("dateTimeIssued") or ""), log_fn=log_fn)
+
+    # Move Step 1 -> Step 2
+    _click_wizard_continue(page)
+    page.locator("div.receiver .edit_address button.ms-pencilIcon").first.wait_for(state="visible", timeout=20000)
+    time.sleep(0.5)
+
+    # Step 2 (buyer & address)
+    if mismatches["step2"]:
+        log_fn(f"  تصحيح الخطوة 2 (بيانات المشتري والعنوان)...")
+        fill_buyer_step(page, expected_doc, log_fn=log_fn)  # advances to Step 3
+    else:
+        _click_wizard_continue(page)
+        page.locator("div.documentSubmission_lineItems").first.wait_for(state="visible", timeout=20000)
+        time.sleep(0.5)
+
+    # Step 3 (invoice lines)
+    if mismatches["step3"]:
+        log_fn(f"  تصحيح الخطوة 3 (البنود والأصناف)...")
+        _clear_all_line_items(page, log_fn=log_fn)
+        fill_lines_step(page, expected_doc, log_fn=log_fn)  # advances to Step 4
+    else:
+        _click_wizard_continue(page)
+        page.locator("div.summarySubmission").first.wait_for(state="visible", timeout=20000)
+        time.sleep(0.5)
+
+    expected_dt = str(expected_doc.get("dateTimeIssued") or "") if str(issue_mode or "").lower() != "auto" else None
+    _, msg, meta = finalize_step(
+        page,
+        "draft",
+        internal_id,
+        expected_dt_iso=expected_dt,
+        is_update=True,
+        log_fn=log_fn,
+    )
+    return msg, meta
+
+
+def review_and_fix_draft_batch(
+    page: Page,
+    draft_batch: list[dict],
+    log_fn=log,
+    stop_evt=None,
+) -> dict[str, int]:
+    """Open each draft in the batch, compare against Excel/ERP payload, fix mismatches, and re-verify."""
+    stats = {"total": len(draft_batch), "matched": 0, "fixed": 0, "failed": 0}
+    if not draft_batch:
+        return stats
+
+    log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    log_fn(f"بدء المراجعة التلقائية لـ {len(draft_batch)} مسودة ومطابقتها ببيانات الإكسيل...")
+    log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+
+    for idx, entry in enumerate(draft_batch, start=1):
+        if stop_evt is not None and stop_evt.is_set():
+            log_fn("تم إيقاف المراجعة بناءً على طلبك.")
+            break
+
+        internal_id = entry.get("internal_id", "")
+        draft_id = str(entry.get("draft_id") or "")
+        portal_iid = str(entry.get("portal_internal_id") or "")
+        issue_mode = entry.get("issue_mode")
+        expected_doc = entry.get("expected_doc") or {}
+
+        log_fn(f"🔎 [{idx}/{len(draft_batch)}] مراجعة المسودة #{draft_id or '?'} (ERP: {internal_id})...")
+        try:
+            matched_id, actual_doc = _find_and_open_draft(page, draft_id, portal_iid)
+            mismatches = compare_draft_with_expected(actual_doc, expected_doc, issue_mode=issue_mode)
+            all_issues = mismatches["step1"] + mismatches["step2"] + mismatches["step3"]
+
+            if not all_issues:
+                stats["matched"] += 1
+                log_fn(f"  ✓ المسودة #{matched_id} مطابقة 100% لبيانات الإكسيل (بدون أي تعديل).")
+                _close_submission_page(page)
+                continue
+
+            log_fn(f"  ⚠ وُجدت فروقات في المسودة #{matched_id}: {' | '.join(all_issues)}")
+            _apply_draft_fixes_and_save(page, internal_id, expected_doc, mismatches, issue_mode, log_fn=log_fn)
+            _close_submission_page(page)
+
+            # Re-open from Drafts tab to verify the saved edits persisted on ETA's server
+            _, rechecked_doc = _find_and_open_draft(page, matched_id, portal_iid)
+            remaining = compare_draft_with_expected(rechecked_doc, expected_doc, issue_mode=issue_mode)
+            rem_issues = remaining["step1"] + remaining["step2"] + remaining["step3"]
+            _close_submission_page(page)
+
+            if not rem_issues:
+                stats["fixed"] += 1
+                log_fn(f"  ✓ تم تصحيح المسودة #{matched_id} وتأكيد مطابقتها 100% للإكسيل!")
+            else:
+                stats["failed"] += 1
+                log_fn(f"  ✗ بقيت فروقات بعد التصحيح في #{matched_id}: {' | '.join(rem_issues)}")
+        except Exception as exc:
+            stats["failed"] += 1
+            err = str(exc)
+            log_fn(f"  ✗ تعذر مراجعة/تصحيح المسودة #{draft_id or '?'} ({internal_id}): {err}")
+            dump_debug(page, f"review_{internal_id}", err)
+            _close_submission_page(page)
+
+    log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    log_fn(
+        f"نتيجة مراجعة الدفعة ({stats['total']} مسودة): "
+        f"✓ {stats['matched']} مطابقة | 🛠 {stats['fixed']} تم تصحيحها | ⚠ {stats['failed']} تحتاج تدخل يدوي"
+    )
+    log_fn("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    return stats
+
+
+def finalize_step(
+    page: Page,
+    mode: str,
+    internal_id: str,
+    expected_dt_iso: Optional[str] = None,
+    is_update: bool = False,
+    log_fn=log,
+) -> tuple[str, str, dict[str, str]]:
+    """Return (eta_status, message, meta)."""
     _dismiss_teaching_bubble(page)
 
     if mode == "draft":
-        log_fn(f"4/4 حفظ الفاتورة {internal_id} كمسودة على البوابة...")
+        log_fn(f"4/4 {'حفظ تعديلات' if is_update else 'حفظ'} الفاتورة {internal_id} كمسودة على البوابة...")
         save_btn = page.locator(
+            "button.ms-Button--hasMenu[aria-label='حفظ'], "
             "div.navigation button.ms-Button--hasMenu[aria-roledescription='split button']"
         ).first
         if save_btn.count() == 0:
@@ -745,15 +1639,35 @@ def finalize_step(page: Page, mode: str, internal_id: str, log_fn=log) -> tuple[
         save_btn.wait_for(state="visible", timeout=10000)
 
         saved_info: dict[str, Any] = {}
+        sent_dt_iso = ""
+        sent_internal_id = ""
         try:
             with page.expect_response(
-                lambda r: "/api/v1/documents/drafts" in r.url and r.request.method == "POST",
+                lambda r: "/api/v1/documents/drafts" in r.url and r.request.method in ("POST", "PUT", "PATCH"),
                 timeout=15000,
             ) as resp_info:
                 save_btn.click()
             resp = resp_info.value
+            try:
+                req_raw = resp.request.post_data
+                if req_raw:
+                    req_obj = json.loads(req_raw)
+                    doc_obj = req_obj.get("document") if isinstance(req_obj.get("document"), dict) else req_obj
+                    sent_dt_iso = str(doc_obj.get("dateTimeIssued") or req_obj.get("dateTimeIssued") or "").strip()
+                    sent_internal_id = str(
+                        doc_obj.get("internalID")
+                        or doc_obj.get("internalId")
+                        or req_obj.get("internalID")
+                        or req_obj.get("internalId")
+                        or ""
+                    ).strip()
+            except Exception:
+                pass
             if resp.ok:
-                saved_info = resp.json()
+                try:
+                    saved_info = resp.json() if resp.text().strip() else {}
+                except Exception:
+                    saved_info = {}
             else:
                 raise RuntimeError(f"فشل حفظ المسودة (HTTP {resp.status}): {resp.text()[:300]}")
         except PwTimeout:
@@ -761,15 +1675,43 @@ def finalize_step(page: Page, mode: str, internal_id: str, log_fn=log) -> tuple[
             time.sleep(1.5)
             body = page.inner_text("body")
             if "مسودة (جاهزة)" in body or "تم الحفظ" in body:
-                return "PortalDraft", "تم حفظ المسودة (جاهزة) على بوابة الضرائب — وقّع حتى 10 مسودات بـ PIN واحد."
+                return (
+                    "PortalDraft",
+                    "تم حفظ المسودة (جاهزة) على بوابة الضرائب — وقّع حتى 10 مسودات بـ PIN واحد.",
+                    {"draftId": "", "portalInternalId": sent_internal_id, "sentDateTimeIssued": sent_dt_iso},
+                )
             raise RuntimeError("لم تصل استجابة تأكيد حفظ المسودة من بوابة الضرائب.")
 
-        draft_id = saved_info.get("draftId", "")
-        ready = saved_info.get("isSubmissionReady", False)
+        draft_id = str(saved_info.get("draftId") or saved_info.get("id") or "")
+        if not sent_internal_id:
+            sent_internal_id = str(saved_info.get("internalId") or saved_info.get("internalID") or "")
+        ready = saved_info.get("isSubmissionReady", True if is_update else False)
         errors = saved_info.get("errors") or []
         if errors or not ready:
             raise RuntimeError(f"المسودة اتحفظت #{draft_id} لكن غير جاهزة: {errors}")
-        return "PortalDraft", f"تم حفظ المسودة جاهزة (#{draft_id}) — ادخل (مسودة) ووقّع حتى 10 فواتير بـ PIN واحد!"
+
+        dt_note = ""
+        if expected_dt_iso and sent_dt_iso:
+            try:
+                exp_dt = parse_iso_to_cairo(expected_dt_iso)
+                got_dt = parse_iso_to_cairo(sent_dt_iso)
+                if abs((exp_dt - got_dt).total_seconds()) <= 120:
+                    log_fn(f"  ✓ تأكيد التاريخ في المسودة: {got_dt.strftime('%d/%m/%Y %I:%M %p').lower()} ({sent_dt_iso})")
+                    dt_note = f" | التاريخ: {got_dt.strftime('%Y-%m-%d %H:%M')}"
+                else:
+                    log_fn(
+                        f"  ⚠ تنبيه: المسودة #{draft_id} اتحفظت بتاريخ {got_dt.strftime('%Y-%m-%d %H:%M')} "
+                        f"مختلف عن المطلوب {exp_dt.strftime('%Y-%m-%d %H:%M')}!"
+                    )
+                    dt_note = f" | ⚠ تاريخ مختلف: {got_dt.strftime('%Y-%m-%d %H:%M')} بدلاً من {exp_dt.strftime('%Y-%m-%d %H:%M')}"
+            except Exception:
+                pass
+        meta = {
+            "draftId": draft_id,
+            "portalInternalId": sent_internal_id,
+            "sentDateTimeIssued": sent_dt_iso,
+        }
+        return "PortalDraft", f"تم حفظ المسودة جاهزة (#{draft_id}){dt_note} — ادخل (مسودة) ووقّع حتى 10 فواتير بـ PIN واحد!", meta
 
     log_fn(f"4/4 فتح نافذة التوقيع للفاتورة {internal_id} — اختر الشهادة وادخل الـ PIN يدوياً...")
     sign_btn = page.locator("div.navigation button.ms-Button--primary").filter(has_text="تسجيل وإرسال").first
@@ -783,7 +1725,7 @@ def finalize_step(page: Page, mode: str, internal_id: str, log_fn=log) -> tuple[
             body = page.inner_text("body")
             if "تم ارسال المستند" in body or "تم إرسال المستند" in body or "Document Submitted" in body:
                 log_fn(f"✓ تم إرسال الفاتورة {internal_id} بنجاح عبر البوابة!")
-                return "PortalSubmitted", "تم الإرسال والتوقيع بنجاح عبر بوابة الضرائب."
+                return "PortalSubmitted", "تم الإرسال والتوقيع بنجاح عبر بوابة الضرائب.", {}
         except Exception:
             pass
     raise TimeoutError("انتهت مهلة انتظار إكمال التوقيع (3 دقائق).")
@@ -796,6 +1738,7 @@ def run_portal_assist(
     log_fn=log,
     stop_evt=None,
     ask_manual_fn=None,
+    review_every: int = 10,
 ) -> None:
     if check_live_agent_running():
         log_fn("⚠ تحذير: ETA-Signing-Agent.exe شغّال حالياً! أوقفه أو اقفله عشان ما يسحبش الفواتير للـ API ويرجع ISFX305.")
@@ -837,9 +1780,13 @@ def run_portal_assist(
             erp = ErpQueueClient(store)
             log_fn(f"جاهز لسحب الفواتير من {erp.server_url} (الوضع: {mode})")
             done = 0
+            draft_batch: list[dict] = []
             while (max_jobs <= 0 or done < max_jobs) and not (stop_evt is not None and stop_evt.is_set()):
                 job = erp.claim_next_job()
                 if not job:
+                    if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
+                        review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
+                        draft_batch.clear()
                     log_fn("لا توجد فواتير منتظرة حالياً... انتظار 8 ثواني.")
                     for _ in range(16):
                         if stop_evt is not None and stop_evt.is_set():
@@ -849,23 +1796,54 @@ def run_portal_assist(
 
                 job_id = job["id"]
                 internal_id = job.get("invoiceInternalId", "")
+                issue_mode = job.get("issueMode")
                 doc = job.get("etaPayload") or {}
                 log_fn(f"▶ استلام مهمة {job_id[:8]} للفاتورة {internal_id}")
                 try:
-                    start_new_simple_invoice_v1(page, log_fn=log_fn)
+                    applied_dt = start_new_simple_invoice_v1(
+                        page,
+                        doc=doc,
+                        issue_mode=issue_mode,
+                        log_fn=log_fn,
+                    )
                     fill_buyer_step(page, doc, log_fn=log_fn)
                     fill_lines_step(page, doc, log_fn=log_fn)
-                    eta_status, msg = finalize_step(page, mode, internal_id, log_fn=log_fn)
+                    expected_dt = str(doc.get("dateTimeIssued") or "") if applied_dt is not None else None
+                    eta_status, msg, meta = finalize_step(
+                        page,
+                        mode,
+                        internal_id,
+                        expected_dt_iso=expected_dt,
+                        log_fn=log_fn,
+                    )
                     erp.report_result(
                         job_id,
                         {
                             "status": "completed",
                             "invoiceStatus": "submitted",
                             "etaStatus": eta_status,
-                            "resultPayload": {"mode": f"PORTAL_{mode.upper()}", "message": msg},
+                            "resultPayload": {
+                                "mode": f"PORTAL_{mode.upper()}",
+                                "message": msg,
+                                **meta,
+                            },
                         },
                     )
                     log_fn(f"✓ {internal_id}: {msg}")
+                    if mode == "draft":
+                        draft_batch.append(
+                            {
+                                "job_id": job_id,
+                                "internal_id": internal_id,
+                                "draft_id": meta.get("draftId", ""),
+                                "portal_internal_id": meta.get("portalInternalId", ""),
+                                "issue_mode": issue_mode,
+                                "expected_doc": doc,
+                            }
+                        )
+                        if review_every > 0 and len(draft_batch) >= review_every:
+                            review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
+                            draft_batch.clear()
                     done += 1
                 except Exception as exc:
                     err = str(exc)
@@ -898,6 +1876,11 @@ def run_portal_assist(
                         )
                         log_fn(f"✗ تم تسجيل {internal_id} كـ failed.")
                     done += 1
+
+            # Review any remaining saved drafts when the batch finishes cleanly
+            if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
+                review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
+                draft_batch.clear()
             log_fn("تم إيقاف المساعد المؤقت.")
         finally:
             ctx.close()
@@ -949,7 +1932,7 @@ def run_gui() -> None:
     opts = ttk.LabelFrame(root, text="الإعدادات")
     opts.pack(fill="x", padx=12, pady=6)
     mode_var = tk.StringVar(value="draft")
-    ttk.Radiobutton(opts, text="حفظ كمسودات (موصى به — وقّع حتى 10 مسودات بـ PIN واحد)", variable=mode_var, value="draft").pack(anchor="e", padx=10, pady=3)
+    ttk.Radiobutton(opts, text="حفظ كمسودات + مراجعة وتصحيح تلقائي بعد كل 10 فواتير (موصى به — وقّع حتى 10 مسودات بـ PIN واحد)", variable=mode_var, value="draft").pack(anchor="e", padx=10, pady=3)
     ttk.Radiobutton(opts, text="توقيع مباشر فاتورة بفاتورة (أنت تختار الشهادة وتدخل الـ PIN)", variable=mode_var, value="sign").pack(anchor="e", padx=10, pady=3)
     note = ttk.Label(opts, text="تأكد إن ETA-Signing-Agent.exe متوقف قبل البدء. لا يُحفظ الباسورد أو الـ PIN.", foreground="#555", font=("Segoe UI", 9))
     note.pack(anchor="e", padx=10, pady=(2, 6))
@@ -1023,6 +2006,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Temporary ETA Portal Assist (submissionChannel=3)")
     parser.add_argument("--mode", choices=["draft", "sign"], default="draft")
     parser.add_argument("--max-jobs", type=int, default=10)
+    parser.add_argument("--review-every", type=int, default=10, help="Auto-review & fix saved drafts after every N drafts (draft mode)")
     parser.add_argument("--probe", action="store_true", help="Open portal, login once, dump DOM snapshot")
     parser.add_argument("--menu", action="store_true", help="Interactive CLI menu")
     parser.add_argument("--gui", action="store_true", help="Launch clean Arabic GUI (no CMD window)")
@@ -1055,7 +2039,7 @@ def main() -> None:
             print("اختيار غير صحيح.")
             return
 
-    run_portal_assist(mode, max_jobs, probe)
+    run_portal_assist(mode, max_jobs, probe, review_every=args.review_every)
 
 
 if __name__ == "__main__":
