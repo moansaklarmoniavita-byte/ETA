@@ -1647,6 +1647,19 @@ def review_and_fix_draft_batch(
     return stats
 
 
+def _extract_header_internal_id(body_text: str) -> str:
+    clean = re.sub(r"[\u200e\u200f\u202a-\u202e]+", "", body_text or "")
+    clean = re.sub(r"\s+", " ", clean)
+    m = re.search(r"الرقم\s+الداخل[يى]\s*([A-Za-z0-9\-_/]+)", clean)
+    return m.group(1).strip() if m else ""
+
+
+def _is_draft_ready_text(body_text: str) -> bool:
+    clean = re.sub(r"[\u200e\u200f\u202a-\u202e]+", "", body_text or "")
+    clean = re.sub(r"\s+", " ", clean)
+    return bool(re.search(r"مسودة\s*\(\s*جاهزة\s*\)", clean)) or "تم الحفظ" in clean
+
+
 def finalize_step(
     page: Page,
     mode: str,
@@ -1661,11 +1674,12 @@ def finalize_step(
     if mode == "draft":
         log_fn(f"4/4 {'حفظ تعديلات' if is_update else 'حفظ'} الفاتورة {internal_id} كمسودة على البوابة...")
         save_btn = page.locator(
-            "button.ms-Button--hasMenu[aria-label='حفظ'], "
+            "button.ms-Button--default.ms-Button--hasMenu[aria-label='حفظ'], "
+            "div.navigation button.ms-Button--default[aria-label='حفظ'], "
             "div.navigation button.ms-Button--hasMenu[aria-roledescription='split button']"
         ).first
         if save_btn.count() == 0:
-            save_btn = page.locator("div.navigation button").filter(has_text="حفظ").first
+            save_btn = page.locator("div.navigation button").filter(has_text=re.compile(r"^\s*حفظ\s*$")).first
         save_btn.wait_for(state="visible", timeout=10000)
 
         saved_info: dict[str, Any] = {}
@@ -1674,7 +1688,7 @@ def finalize_step(
         try:
             with page.expect_response(
                 lambda r: "/api/v1/documents/drafts" in r.url and r.request.method in ("POST", "PUT", "PATCH"),
-                timeout=15000,
+                timeout=25000,
             ) as resp_info:
                 save_btn.click()
             resp = resp_info.value
@@ -1701,20 +1715,27 @@ def finalize_step(
             else:
                 raise RuntimeError(f"فشل حفظ المسودة (HTTP {resp.status}): {resp.text()[:300]}")
         except PwTimeout:
-            # Fallback to checking UI confirmation text
-            time.sleep(1.5)
+            # Auto-save frequently finishes just before clicking حفظ; check normalized header badge
+            time.sleep(1.0)
             body = page.inner_text("body")
-            if "مسودة (جاهزة)" in body or "تم الحفظ" in body:
+            if _is_draft_ready_text(body):
+                hdr_iid = sent_internal_id or _extract_header_internal_id(body)
+                log_fn(f"  ✓ المسودة محفوظة وجاهزة بالفعل (الرقم الداخلي بالبوابة: {hdr_iid or 'غير ظاهر'}).")
                 return (
                     "PortalDraft",
-                    "تم حفظ المسودة (جاهزة) على بوابة الضرائب — وقّع حتى 10 مسودات بـ PIN واحد.",
-                    {"draftId": "", "portalInternalId": sent_internal_id, "sentDateTimeIssued": sent_dt_iso},
+                    f"تم حفظ المسودة (جاهزة){f' [داخلي {hdr_iid}]' if hdr_iid else ''} — وقّع حتى 10 مسودات بـ PIN واحد.",
+                    {"draftId": "", "portalInternalId": hdr_iid, "sentDateTimeIssued": sent_dt_iso},
                 )
             raise RuntimeError("لم تصل استجابة تأكيد حفظ المسودة من بوابة الضرائب.")
 
         draft_id = str(saved_info.get("draftId") or saved_info.get("id") or "")
         if not sent_internal_id:
             sent_internal_id = str(saved_info.get("internalId") or saved_info.get("internalID") or "")
+        if not sent_internal_id:
+            try:
+                sent_internal_id = _extract_header_internal_id(page.inner_text("body"))
+            except Exception:
+                pass
         ready = saved_info.get("isSubmissionReady", True if is_update else False)
         errors = saved_info.get("errors") or []
         if errors or not ready:
