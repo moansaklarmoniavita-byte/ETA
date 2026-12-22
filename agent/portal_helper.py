@@ -1657,6 +1657,29 @@ def main() -> None:
     run_portal_assist(mode, max_jobs, probe, review_every=args.review_every, speed_profile=args.speed)
 
 
+def _ensure_buyer_name(buyer_box, buyer_name: str, timeout_sec: float = 8.0) -> None:
+    """Fill buyer name and verify React keeps it (guards against async search clearing it -> CF307)."""
+    if not buyer_name:
+        return
+    name_inp = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
+    name_inp.wait_for(state="visible", timeout=10000)
+    _wait_until(lambda: name_inp.is_enabled(), timeout_sec=timeout_sec)
+    for _ in range(3):
+        cur = (name_inp.input_value() or "").strip()
+        if cur != buyer_name:
+            name_inp.fill(buyer_name)
+            try:
+                name_inp.dispatch_event("input")
+                name_inp.dispatch_event("change")
+            except Exception:
+                pass
+            name_inp.press("Tab")
+            time.sleep(_sp("settle"))
+        if (name_inp.input_value() or "").strip() == buyer_name:
+            return
+    raise RuntimeError(f"لم يثبت اسم المشتري في الحقل (المطلوب: {buyer_name!r}، الظاهر: {name_inp.input_value()!r}).")
+
+
 def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> None:
     log_fn("2/4 تعبئة بيانات المشتري والعنوان...")
     receiver = doc.get("receiver") or {}
@@ -1680,7 +1703,14 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> 
     if buyer_type == "B" and buyer_id:
         reg_inp = buyer_box.locator(".issuer_line input.ms-TextField-field").first
         reg_inp.fill(buyer_id)
-        buyer_box.locator("button.btn-search").first.click()
+        try:
+            with page.expect_response(
+                lambda r: "taxpayer" in r.url.lower() or "search" in r.url.lower() or "receiver" in r.url.lower(),
+                timeout=5000,
+            ):
+                buyer_box.locator("button.btn-search").first.click()
+        except Exception:
+            pass
         _wait_until(
             lambda: (buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first.input_value() or "").strip() != "",
             timeout_sec=3.0,
@@ -1690,20 +1720,24 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> 
             search_nid = buyer_box.locator(".issuer_line input.ms-TextField-field[placeholder*='الرقم القومي'], .issuer_line input.ms-TextField-field[maxlength='14']").first
             if search_nid.count() > 0 and search_nid.is_visible():
                 search_nid.fill(buyer_id)
-                buyer_box.locator("button.btn-search").first.click()
-                name_inp_probe = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
-                _wait_until(lambda: name_inp_probe.is_visible() and name_inp_probe.is_enabled(), timeout_sec=3.0)
-        if buyer_name:
-            name_inp = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
-            name_inp.wait_for(state="visible", timeout=10000)
-            if (name_inp.input_value() or "").strip() != buyer_name:
-                name_inp.fill(buyer_name)
+                # Wait for ETA's async NID lookup to complete BEFORE filling buyer_name,
+                # otherwise the late response resets receiver.name back to "" (HTTP 400 CF307!).
+                try:
+                    with page.expect_response(
+                        lambda r: r.request.method == "GET" and "api-portal" in r.url.lower(),
+                        timeout=6000,
+                    ):
+                        buyer_box.locator("button.btn-search").first.click()
+                except Exception:
+                    pass
+                time.sleep(max(0.25, _sp("combo")))
+        _ensure_buyer_name(buyer_box, buyer_name)
 
     # Open address drawer (عنوان المشتري)
     buyer_box.locator(".edit_address button.ms-pencilIcon").first.click()
     panel = page.locator(".ms-Panel .ms-Panel-main").last
     panel.wait_for(state="visible", timeout=12000)
-    time.sleep(_sp("drawer"))
+    time.sleep(max(0.18, _sp("drawer")))
 
     gov = str(addr.get("governate") or "").strip()
     city = str(addr.get("regionCity") or "").strip()
@@ -1711,10 +1745,18 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> 
     bldg = str(addr.get("buildingNumber") or "1").strip()
 
     country_combo = panel.locator(".ms-ComboBox").nth(0)
-    cur_country = norm_ar(country_combo.locator("input.ms-ComboBox-Input").first.input_value())
-    if cur_country != norm_ar("مصر"):
-        if not _select_fluent_control(page, country_combo, "مصر"):
-            raise RuntimeError("تعذر اختيار الدولة: مصر")
+    country_ok = False
+    for _ in range(3):
+        cur_country = norm_ar(country_combo.locator("input.ms-ComboBox-Input").first.input_value())
+        if cur_country == norm_ar("مصر"):
+            country_ok = True
+            break
+        if _select_fluent_control(page, country_combo, "مصر", timeout=5000):
+            country_ok = True
+            break
+        time.sleep(0.35)
+    if not country_ok:
+        raise RuntimeError("تعذر اختيار الدولة: مصر")
 
     if not _wait_until(lambda: panel.locator(".ms-ComboBox").count() >= 3, timeout_sec=8.0):
         raise RuntimeError("لم تتحول حقول المحافظة والمدينة لقوائم بعد اختيار مصر.")
@@ -1741,6 +1783,10 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> 
     save_btn.click()
     panel.wait_for(state="hidden", timeout=10000)
     time.sleep(_sp("settle"))
+
+    # Final CF307 guard: re-verify buyer name after closing address drawer in case async search wiped it
+    if buyer_type != "B" and buyer_name:
+        _ensure_buyer_name(buyer_box, buyer_name)
 
     if advance:
         _click_wizard_continue(page)
@@ -1783,14 +1829,23 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> 
                 raise RuntimeError("تعذر تحويل نوع الكود من GS1 إلى EGS")
             time.sleep(_sp("settle"))
 
-        search_query = item_code[3:] if (item_type == "EGS" and item_code.upper().startswith("EG-")) else item_code
+        item_code_upper = item_code.upper()
+        search_query = item_code_upper[3:] if (item_type == "EGS" and item_code_upper.startswith("EG-")) else item_code_upper
         item_inp = panel.locator(".ms-ComboBox").nth(0).locator("input.ms-ComboBox-Input").first
         item_inp.fill(search_query)
 
         search_btn = panel.locator(".ms-Panel-content button.ms-Button--primary").first
-        search_btn.click()
-        if not pick_fluent_option(page, item_code, timeout=9000):
-            if not pick_fluent_option(page, search_query, timeout=4000):
+        try:
+            with page.expect_response(
+                lambda r: r.request.method == "GET" and "/codetypes/codes/" in r.url.lower(),
+                timeout=8000,
+            ):
+                search_btn.click()
+        except Exception:
+            pass
+        # code_exact=True is CRITICAL: prevents EG-500729743-AC1 from matching AC19 (top prefix hit)!
+        if not pick_fluent_option(page, item_code_upper, timeout=9000, code_exact=True):
+            if not pick_fluent_option(page, search_query, timeout=4000, code_exact=True):
                 raise RuntimeError(f"لم يُعثر على الصنف في البوابة بعد البحث بـ {search_query}")
         time.sleep(_sp("settle"))
 
