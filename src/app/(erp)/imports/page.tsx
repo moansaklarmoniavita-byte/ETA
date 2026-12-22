@@ -10,6 +10,8 @@ interface Mapping {
   buyerName: string;
   nationalId: string;
   taxRegNo: string;
+  governorate: string;
+  city: string;
   itemCode: string;
   description: string;
   quantity: string;
@@ -26,6 +28,8 @@ const MAPPING_FIELDS: Array<{ key: keyof Mapping; label: string; aliases: string
   { key: "buyerName", label: "اسم المشتري", aliases: ["buyer_name", "name", "customer", "اسم", "العميل"] },
   { key: "nationalId", label: "الرقم القومي", aliases: ["national_id", "nid", "الرقم القومي"] },
   { key: "taxRegNo", label: "رقم التسجيل الضريبي (للأعمال)", aliases: ["tax_reg_no", "tax_id", "رقم التسجيل"] },
+  { key: "governorate", label: "المحافظة (مطابقة ذكية مع ETA)", aliases: ["governorate", "governate", "gov", "المحافظة", "محافظة"] },
+  { key: "city", label: "المدينة / القسم / المركز (مطابقة ذكية)", aliases: ["city", "region", "district", "المدينة", "القسم", "المركز"] },
   { key: "itemCode", label: "كود الصنف (مثلاً DK21) *", aliases: ["item_code", "code", "sku", "كود", "الكود"] },
   { key: "description", label: "وصف الصنف", aliases: ["description", "desc", "item_name", "الوصف", "الصنف"] },
   { key: "quantity", label: "الكمية *", aliases: ["quantity", "qty", "الكمية"] },
@@ -42,6 +46,8 @@ const EMPTY_MAPPING: Mapping = {
   buyerName: "",
   nationalId: "",
   taxRegNo: "",
+  governorate: "",
+  city: "",
   itemCode: "",
   description: "",
   quantity: "",

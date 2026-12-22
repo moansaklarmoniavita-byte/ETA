@@ -1,5 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  ETA_EGYPT_ADDRESSES,
+  ETA_GOVERNORATES,
+  resolveEtaAddress,
+  resolveEtaGovernorate,
+  searchEtaAddresses,
+} from "@/lib/address-resolver";
 import { requireRole, requireUser } from "@/lib/auth";
 import { ensureSchema, query } from "@/lib/db";
 import { getSettings, pickRandomEgyptAddress } from "@/lib/settings";
@@ -14,17 +21,46 @@ export async function GET(req: NextRequest) {
   try {
     await requireUser();
     await ensureSchema();
-    const random = req.nextUrl.searchParams.get("random");
-    if (random === "1") {
+    const sp = req.nextUrl.searchParams;
+
+    if (sp.get("random") === "1") {
       const settings = await getSettings();
       const addr = await pickRandomEgyptAddress(settings);
       return NextResponse.json({ ok: true, address: addr });
     }
+    if (sp.get("resolve") === "1") {
+      const result = resolveEtaAddress(sp.get("gov"), sp.get("city"));
+      return NextResponse.json({ ok: true, result });
+    }
+    if (sp.has("search")) {
+      const matches = searchEtaAddresses(sp.get("search") || "", sp.get("gov"), 15);
+      return NextResponse.json({ ok: true, matches });
+    }
+    if (sp.has("gov")) {
+      const gov = resolveEtaGovernorate(sp.get("gov"));
+      return NextResponse.json({
+        ok: true,
+        governorate: gov,
+        cities: gov ? ETA_EGYPT_ADDRESSES[gov] || [] : [],
+      });
+    }
+    if (sp.get("catalog") === "1") {
+      return NextResponse.json({
+        ok: true,
+        governorates: ETA_GOVERNORATES,
+        map: ETA_EGYPT_ADDRESSES,
+      });
+    }
+
     const res = await query(
       `SELECT id, country_code, governorate, city, is_active, use_count, last_used_at
        FROM address_pool ORDER BY governorate ASC, city ASC`
     );
-    return NextResponse.json({ ok: true, addresses: res.rows });
+    return NextResponse.json({
+      ok: true,
+      governorates: ETA_GOVERNORATES,
+      addresses: res.rows,
+    });
   } catch (err) {
     if ((err as Error).message === "UNAUTHORIZED") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     return NextResponse.json({ error: "Failed to fetch addresses" }, { status: 500 });

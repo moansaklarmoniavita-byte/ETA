@@ -2,7 +2,8 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Plus, Save, Send, ShieldCheck, Shuffle, Trash2, AlertCircle } from "lucide-react";
+import { Plus, Save, Search, Send, ShieldCheck, Shuffle, Trash2, AlertCircle, CheckCircle2 } from "lucide-react";
+import { ETA_EGYPT_ADDRESSES, ETA_GOVERNORATES, resolveEtaAddress, searchEtaAddresses } from "@/lib/address-resolver";
 import { ETA_TAX_TYPES, ETA_UNIT_TYPES } from "@/lib/defaults";
 import { fmtMoney } from "@/components/StatusBadge";
 import type { BuyerType, ErpSettings } from "@/lib/types";
@@ -58,10 +59,12 @@ export default function NewInvoicePage() {
   const [buyerNationalId, setBuyerNationalId] = useState("");
   const [buyerTaxRegNo, setBuyerTaxRegNo] = useState("");
   const [randomizeAddress, setRandomizeAddress] = useState(true);
-  const [governorate, setGovernorate] = useState("اسوان");
-  const [city, setCity] = useState("قسم أول أسوان");
-  const [street, setStreet] = useState("قسم أول أسوان");
+  const [governorate, setGovernorate] = useState("الجيزه");
+  const [city, setCity] = useState("قسم الدقى");
+  const [street, setStreet] = useState("قسم الدقى");
   const [buildingNo, setBuildingNo] = useState("1");
+  const [smartAddrQuery, setSmartAddrQuery] = useState("");
+  const [smartMsg, setSmartMsg] = useState("");
   const [notes, setNotes] = useState("");
   const [lines, setLines] = useState<DraftLine[]>([
     {
@@ -140,7 +143,39 @@ export default function NewInvoicePage() {
       setCity(d.address.city);
       setStreet(d.address.street);
       setBuildingNo(d.address.buildingNo);
+      setSmartMsg(`تم السحب العشوائي: ${d.address.governorate} / ${d.address.city}`);
       setRandomizeAddress(false);
+    }
+  }
+
+  const govCities = useMemo(() => ETA_EGYPT_ADDRESSES[governorate] || [], [governorate]);
+  const smartSuggestions = useMemo(
+    () => (smartAddrQuery.trim() ? searchEtaAddresses(smartAddrQuery, null, 8) : []),
+    [smartAddrQuery]
+  );
+
+  function applyExactAddress(gov: string, exactCity: string) {
+    setGovernorate(gov);
+    setCity(exactCity);
+    const streetRule = settings?.buyer.streetRule || "same_as_city";
+    setStreet(
+      streetRule === "fixed"
+        ? settings?.buyer.fixedStreetText || exactCity
+        : streetRule === "city_with_prefix"
+          ? `شارع ${exactCity}`
+          : exactCity
+    );
+    setSmartMsg(`مطابق لقائمة ETA: ${gov} ← ${exactCity}`);
+    setSmartAddrQuery("");
+    setRandomizeAddress(false);
+  }
+
+  function runSmartResolve() {
+    const res = resolveEtaAddress("", smartAddrQuery.trim() || city);
+    if (res.matched) {
+      applyExactAddress(res.governorate, res.city);
+    } else {
+      setSmartMsg(`لم يتم العثور على تطابق لـ "${smartAddrQuery}" — اختر من القائمة الرسمية.`);
     }
   }
 
@@ -379,22 +414,107 @@ export default function NewInvoicePage() {
         </div>
 
         {!randomizeAddress && (
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs pt-2 border-t border-slate-100">
-            <div>
-              <label className="block font-semibold text-slate-600 mb-1">المحافظة</label>
-              <input value={governorate} onChange={(e) => setGovernorate(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200" />
+          <div className="space-y-3 text-xs pt-3 border-t border-slate-100">
+            {/* Smart quick finder */}
+            <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="font-bold text-emerald-900 flex items-center gap-1.5">
+                  <Search className="w-3.5 h-3.5" />
+                  بحث ذكي عن أي منطقة أو مدينة (حتى لو مش عارف هي قسم ولا مركز!)
+                </label>
+                {smartMsg && (
+                  <span className="text-[11px] font-semibold text-emerald-700 inline-flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {smartMsg}
+                  </span>
+                )}
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={smartAddrQuery}
+                  onChange={(e) => setSmartAddrQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      runSmartResolve();
+                    }
+                  }}
+                  placeholder='اكتب مثلاً: الدقي، 6 أكتوبر، مدينة نصر، شبين الكوم، طنطا، الغردقة، الأقصر...'
+                  className="flex-1 px-3 py-2 rounded-xl border border-emerald-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <button
+                  type="button"
+                  onClick={runSmartResolve}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold hover:bg-emerald-700"
+                >
+                  مطابقة تلقائية
+                </button>
+              </div>
+              {smartSuggestions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {smartSuggestions.map((s) => (
+                    <button
+                      type="button"
+                      key={`${s.governorate}-${s.city}`}
+                      onClick={() => applyExactAddress(s.governorate, s.city)}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-emerald-200 hover:bg-emerald-100 text-[11px] font-semibold text-slate-800"
+                    >
+                      {s.governorate} — <span className="text-emerald-700">{s.city}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-            <div>
-              <label className="block font-semibold text-slate-600 mb-1">المدينة / القسم</label>
-              <input value={city} onChange={(e) => setCity(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200" />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-600 mb-1">اسم الشارع</label>
-              <input value={street} onChange={(e) => setStreet(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200" />
-            </div>
-            <div>
-              <label className="block font-semibold text-slate-600 mb-1">رقم المبنى</label>
-              <input value={buildingNo} onChange={(e) => setBuildingNo(e.target.value)} dir="ltr" className="w-full px-3 py-2 rounded-xl border border-slate-200" />
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">المحافظة (قائمة ETA الرسمية — 27)</label>
+                <select
+                  value={governorate}
+                  onChange={(e) => {
+                    const g = e.target.value;
+                    setGovernorate(g);
+                    const firstCity = ETA_EGYPT_ADDRESSES[g]?.[0] || "";
+                    setCity(firstCity);
+                    if ((settings?.buyer.streetRule || "same_as_city") === "same_as_city") {
+                      setStreet(firstCity);
+                    }
+                    setSmartMsg(`قيمة ETA: ${g} / ${firstCity}`);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                >
+                  {ETA_GOVERNORATES.map((g) => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">المدينة / القسم / المركز ({govCities.length} خيار)</label>
+                <select
+                  value={city}
+                  onChange={(e) => {
+                    const c = e.target.value;
+                    setCity(c);
+                    if ((settings?.buyer.streetRule || "same_as_city") === "same_as_city") {
+                      setStreet(c);
+                    }
+                    setSmartMsg(`قيمة ETA: ${governorate} / ${c}`);
+                  }}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                >
+                  {govCities.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">اسم الشارع (مطابق للقسم/المدينة)</label>
+                <input value={street} onChange={(e) => setStreet(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-200" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">رقم المبنى</label>
+                <input value={buildingNo} onChange={(e) => setBuildingNo(e.target.value)} dir="ltr" className="w-full px-3 py-2 rounded-xl border border-slate-200" />
+              </div>
             </div>
           </div>
         )}

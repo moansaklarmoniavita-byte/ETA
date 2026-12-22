@@ -1,3 +1,4 @@
+import etaAddressesRaw from "@/data/eta-egypt-addresses.json";
 import type { ErpSettings } from "./types";
 
 export const DEFAULT_SETTINGS: ErpSettings = {
@@ -72,44 +73,9 @@ export const DEFAULT_SETTINGS: ErpSettings = {
   },
 };
 
-export const SEED_ADDRESSES: Array<{ governorate: string; city: string }> = [
-  { governorate: "اسوان", city: "قسم أول أسوان" },
-  { governorate: "اسوان", city: "قسم ثان أسوان" },
-  { governorate: "اسوان", city: "مدينة أسوان الجديدة" },
-  { governorate: "اسوان", city: "مركز إدفو" },
-  { governorate: "اسوان", city: "مركز كوم أمبو" },
-  { governorate: "القاهرة", city: "مدينة نصر أول" },
-  { governorate: "القاهرة", city: "مصر الجديدة" },
-  { governorate: "القاهرة", city: "المعادي" },
-  { governorate: "الجيزة", city: "الدقي" },
-  { governorate: "الجيزة", city: "مدينة 6 أكتوبر" },
-  { governorate: "الجيزة", city: "الهرم" },
-  { governorate: "الإسكندرية", city: "سموحة" },
-  { governorate: "الإسكندرية", city: "سيدي جابر" },
-  { governorate: "الإسكندرية", city: "المنتزه" },
-  { governorate: "الدقهلية", city: "قسم أول المنصورة" },
-  { governorate: "الدقهلية", city: "مركز طلخا" },
-  { governorate: "الدقهلية", city: "ميت غمر" },
-  { governorate: "الشرقية", city: "قسم أول الزقازيق" },
-  { governorate: "الشرقية", city: "العاشر من رمضان" },
-  { governorate: "الغربية", city: "قسم أول طنطا" },
-  { governorate: "الغربية", city: "المحلة الكبرى" },
-  { governorate: "القليوبية", city: "بنها" },
-  { governorate: "المنوفية", city: "شبين الكوم" },
-  { governorate: "البحيرة", city: "دمنهور" },
-  { governorate: "دمياط", city: "دمياط الجديدة" },
-  { governorate: "بورسعيد", city: "حي الشرق" },
-  { governorate: "الإسماعيلية", city: "قسم أول الإسماعيلية" },
-  { governorate: "السويس", city: "حي السويس" },
-  { governorate: "الفيوم", city: "قسم أول الفيوم" },
-  { governorate: "بني سويف", city: "قسم بني سويف" },
-  { governorate: "المنيا", city: "قسم أول المنيا" },
-  { governorate: "أسيوط", city: "قسم أول أسيوط" },
-  { governorate: "سوهاج", city: "قسم أول سوهاج" },
-  { governorate: "قنا", city: "قسم قنا" },
-  { governorate: "الأقصر", city: "قسم الأقصر" },
-  { governorate: "البحر الأحمر", city: "الغردقة" },
-];
+export const SEED_ADDRESSES: Array<{ governorate: string; city: string }> = Object.entries(
+  etaAddressesRaw as Record<string, string[]>
+).flatMap(([governorate, cities]) => cities.map((city) => ({ governorate, city })));
 
 export const SEED_CATALOG_ITEMS = [
   { codeSuffix: "DK21", name: "كاوتش خارجي 18/300 (نيوجول فيتنامي)", category: "الإطارات" },

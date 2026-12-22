@@ -1,3 +1,4 @@
+import { resolveEtaAddress } from "./address-resolver";
 import { writeAuditLog } from "./audit";
 import { ensureSchema, query, withClient } from "./db";
 import { buildEtaPayloadV1, computeLines, validateInvoiceRules } from "./eta-builder";
@@ -99,21 +100,50 @@ export async function createInvoiceRecord(params: CreateInvoiceParams) {
 
   const shouldRandomize =
     params.randomizeAddress ??
-    (settings.buyer.randomizeAddress && (!params.buyerGovernorate || !params.buyerCity));
+    (settings.buyer.randomizeAddress && (!params.buyerGovernorate && !params.buyerCity));
 
-  const resolvedAddress = shouldRandomize
-    ? await pickRandomEgyptAddress(settings)
-    : {
-        country: params.buyerCountry || settings.buyer.defaultCountry || "EG",
-        governorate: params.buyerGovernorate || settings.company.governate || "اسوان",
-        city: params.buyerCity || "قسم أول أسوان",
-        street:
-          params.buyerStreet ||
-          (settings.buyer.streetRule === "fixed"
-            ? settings.buyer.fixedStreetText
-            : params.buyerCity || "قسم أول أسوان"),
-        buildingNo: params.buyerBuildingNo || settings.buyer.defaultBuildingNumber || "1",
+  let resolvedAddress: {
+    country: string;
+    governorate: string;
+    city: string;
+    street: string;
+    buildingNo: string;
+  };
+
+  if (shouldRandomize) {
+    resolvedAddress = await pickRandomEgyptAddress(settings);
+  } else {
+    const smart = resolveEtaAddress(params.buyerGovernorate, params.buyerCity);
+    if (!smart.matched) {
+      return {
+        ok: false as const,
+        errors: [
+          `العنوان (${params.buyerGovernorate || "—"} / ${params.buyerCity || "—"}) غير مطابق لقائمة المحافظات والمدن الرسمية في ETA. اختر القيمة من القائمة أو فعّل العنوان العشوائي.`,
+        ],
+        warnings: validation.warnings,
       };
+    }
+    const exactCity = smart.city;
+    const rawStreet = (params.buyerStreet || "").trim();
+    const shouldNormalizeStreet =
+      !rawStreet ||
+      rawStreet === (params.buyerCity || "").trim();
+    const finalStreet = shouldNormalizeStreet
+      ? settings.buyer.streetRule === "fixed"
+        ? settings.buyer.fixedStreetText || exactCity
+        : settings.buyer.streetRule === "city_with_prefix"
+          ? `شارع ${exactCity}`
+          : exactCity
+      : rawStreet;
+
+    resolvedAddress = {
+      country: params.buyerCountry || settings.buyer.defaultCountry || "EG",
+      governorate: smart.governorate,
+      city: exactCity,
+      street: finalStreet,
+      buildingNo: params.buyerBuildingNo || settings.buyer.defaultBuildingNumber || "1",
+    };
+  }
 
   const issueDateIso = params.issueDate
     ? new Date(params.issueDate).toISOString().replace(/\.\d{3}Z$/, "Z")

@@ -16,6 +16,8 @@ interface MappingConfig {
   buyerName?: string;
   nationalId?: string;
   taxRegNo?: string;
+  governorate?: string;
+  city?: string;
   itemCode?: string;
   description?: string;
   quantity?: string;
@@ -152,8 +154,11 @@ export async function POST(req: NextRequest) {
       const buyerName = pickField(head, mapping.buyerName) || settings.buyer.defaultBuyerNameFallback;
       const nationalId = pickField(head, mapping.nationalId) || null;
       const taxRegNo = pickField(head, mapping.taxRegNo) || null;
+      const rowGov = pickField(head, mapping.governorate) || null;
+      const rowCity = pickField(head, mapping.city) || null;
       const issueDate = pickField(head, mapping.issueDate) || null;
       const notes = pickField(head, mapping.notes) || null;
+      const hasRowAddress = Boolean(rowGov || rowCity);
 
       const lines: InvoiceLineInput[] = groupRows.map((r) => ({
         itemSuffix: pickField(r, mapping.itemCode),
@@ -170,10 +175,12 @@ export async function POST(req: NextRequest) {
           buyerName,
           buyerNationalId: nationalId,
           buyerTaxRegNo: taxRegNo,
+          buyerGovernorate: rowGov,
+          buyerCity: rowCity,
           issueDate,
           notes,
           batchId,
-          randomizeAddress: body.randomizeAddress ?? settings.buyer.randomizeAddress,
+          randomizeAddress: hasRowAddress ? false : (body.randomizeAddress ?? settings.buyer.randomizeAddress),
           lines,
           action,
           user,
