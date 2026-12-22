@@ -635,8 +635,33 @@ def main() -> None:
     parser.add_argument("--mode", choices=["draft", "sign"], default="draft")
     parser.add_argument("--max-jobs", type=int, default=10)
     parser.add_argument("--probe", action="store_true", help="Open portal, login once, dump DOM snapshot")
+    parser.add_argument("--menu", action="store_true", help="Interactive menu")
     args = parser.parse_args()
-    run_portal_assist(args.mode, args.max_jobs, args.probe)
+
+    mode = args.mode
+    max_jobs = args.max_jobs
+    probe = args.probe
+
+    if args.menu:
+        print("=" * 60)
+        print("  ETA Portal Assist (حل مؤقت عبر بوابة الضرائب)")
+        print("=" * 60)
+        print("تأكد إن برنامج ETA-Signing-Agent.exe متوقف قبل المتابعة.\n")
+        print("  1 - حفظ كمسودات (موصى به: وقّع حتى 10 مسودات بـ PIN واحد)")
+        print("  2 - توقيع مباشر فاتورة بفاتورة")
+        print("  3 - اختبار تسجيل الدخول وفحص عناصر البوابة (بدون سحب فواتير)\n")
+        choice = input("اكتب 1 أو 2 أو 3 واضغط Enter: ").strip()
+        if choice == "1":
+            mode, max_jobs, probe = "draft", 10, False
+        elif choice == "2":
+            mode, max_jobs, probe = "sign", 5, False
+        elif choice == "3":
+            mode, max_jobs, probe = "draft", 1, True
+        else:
+            print("اختيار غير صحيح.")
+            return
+
+    run_portal_assist(mode, max_jobs, probe)
 
 
 if __name__ == "__main__":
