@@ -55,7 +55,7 @@ function parsePercentRate(raw: string, fallback: number): number {
   return num;
 }
 
-const ITEM_CODE_SLOT_RE = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|صنف|item[\s_]*code|itemcode|item|sku|code)\s*(\d+)$/i;
+const ITEM_CODE_SLOT_RE = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|item[\s_]*code|itemcode|sku|code)\s*(\d+)$/i;
 
 function findSlotValue(row: Record<string, unknown>, slot: number, basePatterns: RegExp[]): string {
   for (const [rawKey, rawVal] of Object.entries(row)) {

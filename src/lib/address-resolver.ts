@@ -160,9 +160,10 @@ export function resolveEtaGovernorate(rawGov?: string | null): string | null {
 
 function normalizeOrdinalCity(normCity: string): string {
   // Convert reversed "<name> اول/ثان/ثاني/ثالث" -> "اول/ثاني/ثالث <name>"
+  // Note: JS \b does not work on Arabic letters, so match whitespace/string edges explicitly.
   const rev = normCity.match(/^(.+?)\s+(اول|ثان|ثاني|ثالث|رابع)$/);
   const s = rev ? `${rev[2]} ${rev[1]}` : normCity;
-  return s.replace(/^ثان\b/, "ثاني").replace(/\bثان\b/g, "ثاني").trim();
+  return s.replace(/(^|\s)ثان(?=\s|$)/g, "$1ثاني").trim();
 }
 
 function stripParens(raw: string): string {
@@ -177,8 +178,8 @@ function extractParenText(raw: string): string {
 function normalizeCityKey(s: string): string {
   return s
     .replace(/^(قسم|مركز|مدينه)\s+/, "")
-    .replace(/\bثان\b/g, "ثاني")
-    .replace(/\bمدينه\s+/, "")
+    .replace(/(^|\s)ثان(?=\s|$)/g, "$1ثاني")
+    .replace(/(^|\s)مدينه\s+/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
 }

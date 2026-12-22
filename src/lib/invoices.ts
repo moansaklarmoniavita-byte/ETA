@@ -59,8 +59,8 @@ function resolveIssueDateIso(issueDate?: string | null, issueTime?: string | nul
     return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   }
 
-  // Already includes full ISO time/zone
-  if (rawD.includes("T") && !rawT) {
+  // Already includes full ISO time AND explicit timezone (Z or +/-HH:MM)
+  if (rawD.includes("T") && !rawT && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(rawD)) {
     const parsed = new Date(rawD);
     if (!Number.isNaN(parsed.getTime())) {
       return parsed.toISOString().replace(/\.\d{3}Z$/, "Z");

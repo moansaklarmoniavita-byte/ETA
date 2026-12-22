@@ -63,18 +63,27 @@ const EMPTY_MAPPING: Mapping = {
 
 function autoMap(headers: string[]): Mapping {
   const m = { ...EMPTY_MAPPING };
+  const isNonRateTaxHeader = (low: string) =>
+    /ضريب\S*\s*\d+\s*%|قبل\s+الضريب|شامل\s+الضريب|بعد\s+الضريب|اجمالي|إجمالي|مبلغ|قيمه|قيمة/.test(low);
   for (const field of MAPPING_FIELDS) {
-    const found = headers.find((h) => {
+    const exact = headers.find((h) => {
       const low = h.toLowerCase().trim();
-      return field.aliases.some((a) => low === a.toLowerCase() || low.includes(a.toLowerCase()));
+      return field.aliases.some((a) => low === a.toLowerCase());
     });
+    const found =
+      exact ||
+      headers.find((h) => {
+        const low = h.toLowerCase().trim();
+        if (field.key === "taxRate" && isNonRateTaxHeader(low)) return false;
+        return field.aliases.some((a) => low.includes(a.toLowerCase()));
+      });
     if (found) m[field.key] = found;
   }
   return m;
 }
 
 function detectMultiItemSlots(headers: string[]): number[] {
-  const re = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|صنف|item[\s_]*code|itemcode|item|sku|code)\s*(\d+)$/i;
+  const re = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|item[\s_]*code|itemcode|sku|code)\s*(\d+)$/i;
   const slots = new Set<number>();
   for (const h of headers) {
     const m = h.trim().replace(/\s+/g, " ").match(re);
