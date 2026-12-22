@@ -73,6 +73,17 @@ class LocalStore:
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 )"""
             )
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS draft_history (
+                    job_id TEXT PRIMARY KEY,
+                    invoice_internal_id TEXT,
+                    draft_id TEXT,
+                    portal_internal_id TEXT,
+                    duration_ms INTEGER DEFAULT 0,
+                    review_status TEXT DEFAULT 'pending',
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
 
     def set_config(self, key: str, value) -> None:
         with self._conn() as c:
@@ -111,6 +122,28 @@ class LocalStore:
                    VALUES(?, ?, ?, ?, ?)
                    ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, eta_uuid=excluded.eta_uuid, message=excluded.message""",
                 (job_id, internal_id, status, eta_uuid or "", message[:500]),
+            )
+
+    def record_draft(
+        self,
+        job_id: str,
+        internal_id: str,
+        draft_id: str,
+        portal_internal_id: str,
+        duration_ms: int = 0,
+        review_status: str = "pending",
+    ) -> None:
+        with self._conn() as c:
+            c.execute(
+                """INSERT INTO draft_history(job_id, invoice_internal_id, draft_id, portal_internal_id, duration_ms, review_status, updated_at)
+                   VALUES(?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(job_id) DO UPDATE SET
+                     draft_id=COALESCE(NULLIF(excluded.draft_id, ''), draft_history.draft_id),
+                     portal_internal_id=COALESCE(NULLIF(excluded.portal_internal_id, ''), draft_history.portal_internal_id),
+                     duration_ms=CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE draft_history.duration_ms END,
+                     review_status=excluded.review_status,
+                     updated_at=CURRENT_TIMESTAMP""",
+                (job_id, internal_id, draft_id or "", portal_internal_id or "", int(duration_ms or 0), review_status),
             )
 
     def recent_logs(self, limit: int = 30):

@@ -1,0 +1,159 @@
+{
+  "workflows": [
+    {
+      "id": "portal_create_draft",
+      "name": "فاتورة بسيطة — حفظ كمسودة سريعة (Turbo)",
+      "description": "يبني الفاتورة بسرعة عالية ويضبط تاريخ/وقت الإصدار من الإكسيل ويحفظها كمسودة جاهزة.",
+      "trigger": "job_draft",
+      "enabled": true,
+      "steps": [
+        {
+          "id": "pd-1",
+          "tool": "open_new_invoice_v1",
+          "label": "فتح فاتورة جديدة v1.0 بسيطة",
+          "params": { "reuseSpa": true },
+          "enabled": true
+        },
+        {
+          "id": "pd-2",
+          "tool": "apply_issue_datetime",
+          "label": "ضبط تاريخ ووقت الإصدار (بدون لمس التسليم)",
+          "params": { "strict": true },
+          "enabled": true
+        },
+        {
+          "id": "pd-3",
+          "tool": "continue_wizard",
+          "label": "الانتقال لبيانات المشتري",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "pd-4",
+          "tool": "fill_buyer_and_address",
+          "label": "تعبئة المشتري والعنوان",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "pd-5",
+          "tool": "fill_line_items",
+          "label": "إضافة الأصناف والوحدات والضرائب",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "pd-6",
+          "tool": "save_draft_fast",
+          "label": "حفظ الفاتورة كمسودة جاهزة",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "pd-7",
+          "tool": "report_job_ack",
+          "label": "إرسال تأكيد الإنجاز (ACK)",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "pd-8",
+          "tool": "close_to_new_document",
+          "label": "العودة السريعة لصفحة وثيقة جديدة",
+          "params": {},
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "portal_create_and_sign",
+      "name": "فاتورة بسيطة — توقيع وإرسال مباشر",
+      "description": "يبني الفاتورة بسرعة ثم يفتح نافذة التوقيع لإدخال الـ PIN يدوياً.",
+      "trigger": "job_sign",
+      "enabled": true,
+      "steps": [
+        {
+          "id": "ps-1",
+          "tool": "open_new_invoice_v1",
+          "label": "فتح فاتورة جديدة v1.0 بسيطة",
+          "params": { "reuseSpa": true },
+          "enabled": true
+        },
+        {
+          "id": "ps-2",
+          "tool": "apply_issue_datetime",
+          "label": "ضبط تاريخ ووقت الإصدار (بدون لمس التسليم)",
+          "params": { "strict": true },
+          "enabled": true
+        },
+        {
+          "id": "ps-3",
+          "tool": "continue_wizard",
+          "label": "الانتقال لبيانات المشتري",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "ps-4",
+          "tool": "fill_buyer_and_address",
+          "label": "تعبئة المشتري والعنوان",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "ps-5",
+          "tool": "fill_line_items",
+          "label": "إضافة الأصناف والوحدات والضرائب",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "ps-6",
+          "tool": "sign_and_submit_manual",
+          "label": "تسجيل وإرسال (توقيع يدوي)",
+          "params": {},
+          "enabled": true
+        },
+        {
+          "id": "ps-7",
+          "tool": "report_job_ack",
+          "label": "إرسال تأكيد الإنجاز (ACK)",
+          "params": {},
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "portal_review_drafts",
+      "name": "مراجعة وتصحيح دفعة المسودات (كل 10 فواتير)",
+      "description": "يفتح تبويب مسودة ويطابق كل مسودة مع ملف الإكسيل ويصلح أي فرق تلقائياً.",
+      "trigger": "batch_review",
+      "enabled": true,
+      "steps": [
+        {
+          "id": "pr-1",
+          "tool": "review_and_fix_batch",
+          "label": "مراجعة ومطابقة وتصحيح دفعة المسودات",
+          "params": { "batchSize": 10 },
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "portal_hourly_reconcile",
+      "name": "المراجع التلقائي كل ساعة (Supervisor)",
+      "description": "يكتشف المهام العالقة في processing ويعيد جدولتها تلقائياً.",
+      "trigger": "schedule_hourly",
+      "enabled": true,
+      "steps": [
+        {
+          "id": "hr-1",
+          "tool": "run_reconcile",
+          "label": "استعادة المهام العالقة في الطابور",
+          "params": { "stuckMinutes": 15 },
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}

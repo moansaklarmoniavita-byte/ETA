@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Copy, Cpu, KeyRound, Plus, RefreshCw, RotateCcw, Trash2, Workflow, X, XCircle } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, Cpu, KeyRound, Play, Plus, RefreshCw, RotateCcw, Save, Trash2, Workflow, X, XCircle, Zap } from "lucide-react";
 import { StatusBadge, fmtDate, fmtMoney } from "@/components/StatusBadge";
 
 interface JobRow {
@@ -40,16 +40,77 @@ interface AgentRow {
   is_active: boolean;
 }
 
+interface PortalStep {
+  id: string;
+  tool: string;
+  label: string;
+  params: Record<string, unknown>;
+  enabled: boolean;
+}
+
+interface PortalWorkflow {
+  id: string;
+  name: string;
+  description: string;
+  trigger: string;
+  enabled: boolean;
+  steps: PortalStep[];
+}
+
+interface PortalToolMeta {
+  tool: string;
+  category: string;
+  label: string;
+  description: string;
+}
+
+interface PortalConfig {
+  speedProfile: "turbo" | "balanced" | "safe";
+  reviewEvery: number;
+  pollIntervalSeconds: number;
+  reconcileIntervalMinutes: number;
+  maxJobsPerRun: number;
+  defaultMode: "draft" | "sign";
+  reuseBrowserRoute: boolean;
+}
+
+interface PortalRuntime {
+  lastSyncAt: string | null;
+  lastRun: {
+    workflowName?: string;
+    internalId?: string;
+    speedProfile?: string;
+    status?: string;
+    totalDurationMs?: number;
+    steps?: Array<{ id: string; tool: string; label: string; status: string; durationMs: number; message?: string }>;
+  } | null;
+}
+
 function isOnline(ts: string | null): boolean {
   if (!ts) return false;
   return Date.now() - new Date(ts).getTime() < 90 * 1000;
 }
 
 export default function WorkflowsPage() {
-  const [tab, setTab] = useState<"queue" | "templates" | "agents">("queue");
+  const [tab, setTab] = useState<"queue" | "studio" | "templates" | "agents">("queue");
   const [jobs, setJobs] = useState<JobRow[]>([]);
   const [templates, setTemplates] = useState<TemplateRow[]>([]);
   const [agents, setAgents] = useState<AgentRow[]>([]);
+  const [portalCfg, setPortalCfg] = useState<PortalConfig>({
+    speedProfile: "turbo",
+    reviewEvery: 10,
+    pollIntervalSeconds: 2,
+    reconcileIntervalMinutes: 60,
+    maxJobsPerRun: 10,
+    defaultMode: "draft",
+    reuseBrowserRoute: true,
+  });
+  const [portalWfs, setPortalWfs] = useState<PortalWorkflow[]>([]);
+  const [portalTools, setPortalTools] = useState<PortalToolMeta[]>([]);
+  const [portalRuntime, setPortalRuntime] = useState<PortalRuntime>({ lastSyncAt: null, lastRun: null });
+  const [selectedWfId, setSelectedWfId] = useState("portal_create_draft");
+  const [addToolKey, setAddToolKey] = useState("continue_wizard");
+  const [savingStudio, setSavingStudio] = useState(false);
   const [agentName, setAgentName] = useState("");
   const [newApiKey, setNewApiKey] = useState("");
   const [msg, setMsg] = useState("");
@@ -63,14 +124,68 @@ export default function WorkflowsPage() {
   const [tplMode, setTplMode] = useState("queue_for_agent");
 
   async function loadAll() {
-    const [j, t, a] = await Promise.all([
+    const [j, t, a, pw] = await Promise.all([
       fetch("/api/workflows/jobs").then((r) => r.json()),
       fetch("/api/workflows/templates").then((r) => r.json()),
       fetch("/api/agents").then((r) => r.json()),
+      fetch("/api/portal-workflows").then((r) => r.json()),
     ]);
     if (j.ok) setJobs(j.jobs);
     if (t.ok) setTemplates(t.templates);
     if (a.ok) setAgents(a.agents);
+    if (pw.ok) {
+      if (pw.config) setPortalCfg(pw.config);
+      if (Array.isArray(pw.workflows)) setPortalWfs(pw.workflows);
+      if (Array.isArray(pw.toolCatalog)) setPortalTools(pw.toolCatalog);
+      if (pw.runtime) setPortalRuntime(pw.runtime);
+    }
+  }
+
+  const activeWf = portalWfs.find((w) => w.id === selectedWfId) || portalWfs[0] || null;
+
+  function patchActiveWfSteps(updater: (steps: PortalStep[]) => PortalStep[]) {
+    if (!activeWf) return;
+    setPortalWfs((prev) =>
+      prev.map((w) => (w.id === activeWf.id ? { ...w, steps: updater(w.steps) } : w))
+    );
+  }
+
+  async function saveStudio(resetDefaults = false) {
+    setSavingStudio(true);
+    try {
+      const res = await fetch("/api/portal-workflows", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          resetDefaults ? { resetDefaults: true } : { config: portalCfg, workflows: portalWfs }
+        ),
+      });
+      const d = await res.json();
+      if (d.ok) {
+        if (d.config) setPortalCfg(d.config);
+        if (d.workflows) setPortalWfs(d.workflows);
+        setMsg(resetDefaults ? "تمت إعادة الضبط للخطوات الافتراضية." : "تم حفظ الإعدادات والخطوات — سيتم مزامنتها تلقائياً مع اللابتوب خلال ثوانٍ.");
+      } else {
+        setMsg(d.error || "تعذر الحفظ.");
+      }
+    } finally {
+      setSavingStudio(false);
+    }
+  }
+
+  async function sendStudioCommand(command: "review_now" | "reconcile_now") {
+    const res = await fetch("/api/portal-workflows", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command }),
+    });
+    const d = await res.json();
+    if (d.ok) {
+      setMsg(d.report?.summary || d.message || "تم تنفيذ الأمر.");
+      loadAll();
+    } else {
+      setMsg(d.error || "تعذر تنفيذ الأمر.");
+    }
   }
 
   useEffect(() => {
@@ -170,10 +285,14 @@ export default function WorkflowsPage() {
         </div>
       )}
 
-      <div className="inline-flex p-1 rounded-xl bg-slate-200/70 gap-1">
+      <div className="inline-flex flex-wrap p-1 rounded-xl bg-slate-200/70 gap-1">
         <button onClick={() => setTab("queue")} className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${tab === "queue" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}>
           <RefreshCw className="w-3.5 h-3.5" />
           طابور المهام ({jobs.length})
+        </button>
+        <button onClick={() => setTab("studio")} className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${tab === "studio" ? "bg-white shadow text-emerald-700" : "text-slate-600"}`}>
+          <Zap className="w-3.5 h-3.5" />
+          استوديو البوابة (Sahl Turbo)
         </button>
         <button onClick={() => setTab("templates")} className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold ${tab === "templates" ? "bg-white shadow text-slate-900" : "text-slate-600"}`}>
           <Workflow className="w-3.5 h-3.5" />
@@ -237,6 +356,264 @@ export default function WorkflowsPage() {
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {tab === "studio" && (
+        <div className="space-y-5 text-xs">
+          {/* Speed Profile & Remote Control */}
+          <div className="card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold flex items-center gap-1.5">
+                  <Zap className="w-4 h-4 text-emerald-600" />
+                  إعدادات محرك السرعة والمزامنة (Sahl-Style)
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  أي تعديل هنا يتزامن تلقائياً مع برنامج البوابة على اللابتوب خلال ثوانٍ.
+                  {portalRuntime.lastSyncAt ? ` • آخر مزامنة: ${fmtDate(portalRuntime.lastSyncAt)}` : ""}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => sendStudioCommand("review_now")} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-800 font-bold hover:bg-amber-100">
+                  <Play className="w-3.5 h-3.5" />
+                  مراجعة المسودات الآن
+                </button>
+                <button type="button" onClick={() => sendStudioCommand("reconcile_now")} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-sky-300 bg-sky-50 text-sky-800 font-bold hover:bg-sky-100">
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  تشغيل المراجع (Supervisor)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">وضع السرعة</label>
+                <select
+                  value={portalCfg.speedProfile}
+                  onChange={(e) => setPortalCfg((c) => ({ ...c, speedProfile: e.target.value as PortalConfig["speedProfile"] }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-semibold"
+                >
+                  <option value="turbo">Turbo — أسرع وضع (موصى به)</option>
+                  <option value="balanced">Balanced — متوازن</option>
+                  <option value="safe">Safe — آمن للشبكة البطيئة</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">مراجعة تلقائية كل (مسودة)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={portalCfg.reviewEvery}
+                  onChange={(e) => setPortalCfg((c) => ({ ...c, reviewEvery: Number(e.target.value) }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">معدل سحب الطابور (ثانية)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={portalCfg.pollIntervalSeconds}
+                  onChange={(e) => setPortalCfg((c) => ({ ...c, pollIntervalSeconds: Number(e.target.value) }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">المراجع التلقائي كل (دقيقة)</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={720}
+                  value={portalCfg.reconcileIntervalMinutes}
+                  onChange={(e) => setPortalCfg((c) => ({ ...c, reconcileIntervalMinutes: Number(e.target.value) }))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="inline-flex items-center gap-2 font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={portalCfg.reuseBrowserRoute}
+                  onChange={(e) => setPortalCfg((c) => ({ ...c, reuseBrowserRoute: e.target.checked }))}
+                />
+                إعادة استخدام صفحة /newDocument بدون Reload كامل (يسرّع جداً بين الفواتير)
+              </label>
+              <div className="flex gap-2">
+                <button type="button" disabled={savingStudio} onClick={() => saveStudio(true)} className="px-3.5 py-2 rounded-xl border border-slate-200 bg-white font-semibold hover:bg-slate-50">
+                  استعادة الافتراضي
+                </button>
+                <button type="button" disabled={savingStudio} onClick={() => saveStudio(false)} className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl font-bold">
+                  <Save className="w-3.5 h-3.5" />
+                  {savingStudio ? "جاري الحفظ..." : "حفظ ومزامنة مع اللابتوب"}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Live Step Timing Monitor */}
+          {portalRuntime.lastRun && (
+            <div className="card p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold">
+                  آخر تنفيذ: {portalRuntime.lastRun.workflowName || "—"}
+                  {portalRuntime.lastRun.internalId ? ` • ${portalRuntime.lastRun.internalId}` : ""}
+                </h3>
+                <span className="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold">
+                  {((portalRuntime.lastRun.totalDurationMs || 0) / 1000).toFixed(1)} ثانية • {portalRuntime.lastRun.speedProfile || "turbo"}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-2">
+                {(portalRuntime.lastRun.steps || []).map((st) => (
+                  <div
+                    key={st.id}
+                    className={`p-2.5 rounded-xl border ${
+                      st.status === "done"
+                        ? "bg-emerald-50/60 border-emerald-200 text-emerald-900"
+                        : st.status === "failed"
+                          ? "bg-rose-50 border-rose-200 text-rose-800"
+                          : "bg-slate-50 border-slate-200 text-slate-500"
+                    }`}
+                  >
+                    <div className="font-semibold truncate">{st.label}</div>
+                    <div className="text-[11px] font-mono mt-0.5">
+                      {st.status} • {(st.durationMs / 1000).toFixed(2)}s
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Step Workflow Editor */}
+          <div className="card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-2">
+                {portalWfs.map((wf) => (
+                  <button
+                    key={wf.id}
+                    type="button"
+                    onClick={() => setSelectedWfId(wf.id)}
+                    className={`px-3 py-1.5 rounded-xl border font-bold ${
+                      activeWf?.id === wf.id
+                        ? "bg-slate-900 text-white border-slate-900"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    {wf.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {activeWf && (
+              <div className="space-y-2.5">
+                <p className="text-slate-500">{activeWf.description}</p>
+                {activeWf.steps.map((st, idx) => (
+                  <div key={st.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 flex flex-wrap items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={st.enabled}
+                      onChange={(e) =>
+                        patchActiveWfSteps((steps) =>
+                          steps.map((x, i) => (i === idx ? { ...x, enabled: e.target.checked } : x))
+                        )
+                      }
+                    />
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                      {st.tool}
+                    </span>
+                    <input
+                      value={st.label}
+                      onChange={(e) =>
+                        patchActiveWfSteps((steps) =>
+                          steps.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x))
+                        )
+                      }
+                      className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() =>
+                        patchActiveWfSteps((steps) => {
+                          const next = [...steps];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          return next;
+                        })
+                      }
+                      className="p-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-30"
+                      title="لأعلى"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === activeWf.steps.length - 1}
+                      onClick={() =>
+                        patchActiveWfSteps((steps) => {
+                          const next = [...steps];
+                          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                          return next;
+                        })
+                      }
+                      className="p-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-30"
+                      title="لأسفل"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => patchActiveWfSteps((steps) => steps.filter((_, i) => i !== idx))}
+                      className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50"
+                      title="حذف الخطوة"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+
+                <div className="flex flex-wrap items-center gap-2 pt-2">
+                  <select
+                    value={addToolKey}
+                    onChange={(e) => setAddToolKey(e.target.value)}
+                    className="px-3 py-2 rounded-xl border border-slate-200 bg-white"
+                  >
+                    {portalTools.map((t) => (
+                      <option key={t.tool} value={t.tool}>
+                        {t.label} ({t.tool})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const meta = portalTools.find((t) => t.tool === addToolKey);
+                      if (!meta) return;
+                      patchActiveWfSteps((steps) => [
+                        ...steps,
+                        {
+                          id: `st-${Date.now()}`,
+                          tool: meta.tool,
+                          label: meta.label,
+                          params: {},
+                          enabled: true,
+                        },
+                      ]);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-900 text-white font-bold"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    إضافة خطوة
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -22,6 +22,8 @@ agent/dist/
 agent/build/
 agent/*.spec
 agent/__pycache__/
+agent/config.json
+agent/agent.log
 *.db
 *.sqlite
 *.sqlite3

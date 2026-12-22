@@ -15,12 +15,48 @@ import sys
 import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 import requests
 from playwright.sync_api import Page, TimeoutError as PwTimeout, sync_playwright
 
 from dpapi_store import DB_DIR, LocalStore
+from workflow_engine import EtaWorkflowEngine, load_workflows, save_workflows
+
+WORKFLOWS_PATH = Path(DB_DIR) / "workflows.json"
+DEFAULT_WORKFLOWS_FILE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "workflows.json"
+
+SPEED_PROFILES: dict[str, dict[str, float]] = {
+    "turbo": {"poll": 0.04, "settle": 0.05, "combo": 0.08, "drawer": 0.06, "idle": 2.0},
+    "balanced": {"poll": 0.08, "settle": 0.14, "combo": 0.18, "drawer": 0.14, "idle": 4.0},
+    "safe": {"poll": 0.12, "settle": 0.28, "combo": 0.35, "drawer": 0.25, "idle": 6.0},
+}
+_ACTIVE_SPEED = "turbo"
+_UNIT_SCROLL_CACHE: dict[str, float] = {}
+
+
+def set_speed_profile(profile: str) -> None:
+    global _ACTIVE_SPEED
+    if profile in SPEED_PROFILES:
+        _ACTIVE_SPEED = profile
+
+
+def _sp(key: str) -> float:
+    return SPEED_PROFILES.get(_ACTIVE_SPEED, SPEED_PROFILES["turbo"])[key]
+
+
+def _wait_until(pred, timeout_sec: float = 8.0, interval: Optional[float] = None) -> bool:
+    step = interval if interval is not None else _sp("poll")
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            if pred():
+                return True
+        except Exception:
+            pass
+        time.sleep(step)
+    return False
 
 PORTAL_BASE = "https://invoicing.eta.gov.eg"
 PROFILE_DIR = os.path.join(DB_DIR, "portal_profile")
@@ -260,6 +296,52 @@ class ErpQueueClient:
         )
         resp.raise_for_status()
 
+    def sync(
+        self,
+        mode: str,
+        last_run: Optional[dict] = None,
+        command_ack: Optional[dict] = None,
+    ) -> Optional[dict]:
+        """Sahl-style single-call remote config, workflow & command sync (safe fallback if old server)."""
+        try:
+            payload: dict[str, Any] = {
+                "hostname": f"{os.environ.get('COMPUTERNAME', 'local')}-portal-assist",
+                "agentVersion": "2.0.0-turbo",
+                "mode": f"PORTAL_{mode.upper()}",
+            }
+            if last_run is not None:
+                payload["lastRun"] = last_run
+            if command_ack is not None:
+                payload["commandAck"] = command_ack
+            resp = requests.post(
+                f"{self.server_url}/api/agent/sync",
+                headers=self._headers(),
+                json=payload,
+                timeout=12,
+            )
+            if resp.status_code == 404:
+                return None
+            if resp.ok:
+                return resp.json()
+        except Exception:
+            return None
+        return None
+
+    def reconcile(self, stuck_minutes: int = 15) -> Optional[dict]:
+        """Sahl-style Supervisor reconciler: recovers stuck processing jobs on the ERP."""
+        try:
+            resp = requests.post(
+                f"{self.server_url}/api/agent/reconcile",
+                headers=self._headers(),
+                json={"stuckMinutes": int(stuck_minutes or 15)},
+                timeout=15,
+            )
+            if resp.ok:
+                return resp.json()
+        except Exception:
+            return None
+        return None
+
 
 def _is_login_url(url: str) -> bool:
     u = (url or "").lower()
@@ -360,14 +442,12 @@ def click_visible_text(page: Page, candidates: list[str], exact: bool = False, t
 
 
 def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000, code_exact: bool = False) -> bool:
-    """Select an option from an open Fluent UI Callout/Listbox portal.
+    """Turbo single-pass JS option matcher for Fluent UI Callout/Listbox portals.
 
-    When code_exact=True (used for unit codes like EA, tax codes like T1/V009,
-    and EGS), matches strictly on a whole code token so 'EA' never matches 'ANN (Year)'.
+    Performs Arabic normalization and whole-code token matching inside a single
+    page.evaluate() call (~1ms) instead of dozens of slow Python<->Browser roundtrips.
     """
     target = norm_ar(option_text)
-    token_pat = re.compile(rf"(?:^|[\s(\-/]){re.escape(target)}(?:$|[\s)\-/])")
-    deadline = time.time() + timeout / 1000.0
     selector = (
         ".ms-Layer--fixed [role='option'], "
         ".ms-Callout [role='option'], "
@@ -375,52 +455,61 @@ def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000, code_e
         "button.ms-Dropdown-item, "
         "[role='option']"
     )
+    deadline = time.time() + timeout / 1000.0
+    poll_s = _sp("poll")
     while time.time() < deadline:
-        opts = page.locator(selector)
-        count = opts.count()
-        if count > 0:
-            # 1. Exact normalized match (or starts with code/label followed by space/newline)
-            for i in range(count):
-                el = opts.nth(i)
+        idx = page.evaluate(
+            """([sel, target, codeExact]) => {
+                const norm = (s) => String(s || "")
+                    .normalize("NFKC")
+                    .trim()
+                    .toLowerCase()
+                    .replace(/[\\u064b-\\u065f\\u0670]/g, "")
+                    .replace(/أ|إ|آ/g, "ا")
+                    .replace(/ى/g, "ي")
+                    .replace(/ة/g, "ه")
+                    .replace(/\\s+/g, " ");
+                const esc = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+                const tok = new RegExp(`(?:^|[\\\\s(\\\\-/])${esc(target)}(?:$|[\\\\s)\\\\-/])`);
+                const els = Array.from(document.querySelectorAll(sel));
+                const vis = [];
+                for (let i = 0; i < els.length; i++) {
+                    const r = els[i].getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) vis.push({ i, t: norm(els[i].innerText || els[i].textContent || "") });
+                }
+                if (!vis.length) return -1;
+                // 1. Exact or prefix-token match
+                for (const item of vis) {
+                    if (item.t === target || item.t.startsWith(target + " ")) return item.i;
+                }
+                // 2. Whole-token match (prevents 'ea' matching 'year')
+                if (codeExact) {
+                    for (const item of vis) {
+                        if (tok.test(item.t)) return item.i;
+                    }
+                    return -1;
+                }
+                // 3. Substring normalized match (Arabic names/cities/items)
+                for (const item of vis) {
+                    if (item.t.includes(target) || (item.t.length >= 3 && target.includes(item.t))) return item.i;
+                }
+                return -1;
+            }""",
+            [selector, target, code_exact],
+        )
+        if isinstance(idx, int) and idx >= 0:
+            el = page.locator(selector).nth(idx)
+            try:
+                el.scroll_into_view_if_needed(timeout=3000)
+                el.click(timeout=4000)
+                return True
+            except Exception:
                 try:
-                    if not el.is_visible():
-                        continue
-                    txt = norm_ar(el.inner_text())
-                    if txt == target or txt.startswith(target + "\n") or txt.startswith(target + " "):
-                        el.scroll_into_view_if_needed()
-                        el.click()
-                        return True
+                    el.evaluate("e => e.click()")
+                    return True
                 except Exception:
-                    continue
-            # 2. Whole-token match for short codes (EA, T1, V009, EGS) — prevents 'ea' matching 'year'
-            if code_exact:
-                for i in range(count):
-                    el = opts.nth(i)
-                    try:
-                        if not el.is_visible():
-                            continue
-                        txt = norm_ar(el.inner_text())
-                        if token_pat.search(txt):
-                            el.scroll_into_view_if_needed()
-                            el.click()
-                            return True
-                    except Exception:
-                        continue
-            else:
-                # 3. Substring normalized match (for Arabic names/cities/items)
-                for i in range(count):
-                    el = opts.nth(i)
-                    try:
-                        if not el.is_visible():
-                            continue
-                        txt = norm_ar(el.inner_text())
-                        if target in txt or (len(txt) >= 3 and txt in target):
-                            el.scroll_into_view_if_needed()
-                            el.click()
-                            return True
-                    except Exception:
-                        continue
-        time.sleep(0.2)
+                    pass
+        time.sleep(poll_s)
     return False
 
 
@@ -428,21 +517,17 @@ def _open_fluent_control(control) -> None:
     """Open a Fluent UI .ms-ComboBox or .ms-Dropdown reliably without pressing Escape."""
     caret = control.locator("button.ms-ComboBox-CaretDown-button").first
     if caret.count() > 0 and caret.is_visible():
-        caret.scroll_into_view_if_needed()
-        caret.click()
+        caret.click(timeout=5000)
         return
-    control.scroll_into_view_if_needed()
-    control.click()
+    control.scroll_into_view_if_needed(timeout=4000)
+    control.click(timeout=5000)
 
 
 def _select_unit_type(page: Page, unit_combo, unit_type: str) -> bool:
-    """Select a unit code (e.g. EA) from ETA's virtualized Fluent UI ComboBox.
+    """Turbo virtualized Fluent UI unit selector with JS scroll + per-code scrollTop cache.
 
-    ETA's unit list is NOT filtered by typing (typing 'EA' triggers inline RTL
-    autocomplete like 'aEEA' and previously substring-matched 'ANN Years ( yr )').
-    Instead, open the caret, scroll the virtualized listbox until an option
-    strictly starting with the code token (e.g. 'EA each (ST) ( ST )') appears,
-    and click it.
+    Remembers the exact scrollTop for codes like 'EA' so line 2+ selects in <0.1s
+    instead of scrolling 45 steps x 0.2s = 9s per line.
     """
     code = unit_type.strip().upper()
     prefix_pat = re.compile(rf"^{re.escape(code)}(?:\s|\(|$)")
@@ -453,85 +538,118 @@ def _select_unit_type(page: Page, unit_combo, unit_type: str) -> bool:
         return True
 
     _open_fluent_control(unit_combo)
-    time.sleep(0.45)
-
-    def _try_click_exact() -> bool:
-        opts = page.locator(".ms-Callout button.ms-ComboBox-option, .ms-Layer--fixed [role='option']")
-        cnt = opts.count()
-        for i in range(cnt):
-            el = opts.nth(i)
-            try:
-                txt = (el.inner_text() or "").strip().upper()
-                if prefix_pat.search(txt):
-                    el.scroll_into_view_if_needed()
-                    el.click()
-                    time.sleep(0.35)
-                    return True
-            except Exception:
-                continue
+    opt_sel = ".ms-Callout button.ms-ComboBox-option, .ms-Layer--fixed [role='option']"
+    if not _wait_until(lambda: page.locator(opt_sel).count() > 0, timeout_sec=3.5):
         return False
 
-    if _try_click_exact():
-        return True
-
-    # Find the actual scrollable ancestor of the open option buttons and walk downward
-    first_opt = page.locator(".ms-Callout button.ms-ComboBox-option, .ms-Layer--fixed [role='option']").first
-    if first_opt.count() > 0:
-        try:
-            first_opt.evaluate(
-                """el => {
-                    let p = el.parentElement;
-                    while (p && p !== document.body) {
-                        if (p.scrollHeight > p.clientHeight + 10) { p.scrollTop = 0; break; }
-                        p = p.parentElement;
-                    }
-                }"""
-            )
-        except Exception:
-            pass
-        time.sleep(0.25)
-        for _ in range(45):
-            if _try_click_exact():
-                return True
-            try:
-                moved = first_opt.evaluate(
-                    """el => {
-                        let p = el.parentElement;
+    def _try_click_js() -> bool:
+        hit = page.evaluate(
+            """([sel, code]) => {
+                const esc = code.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+                const re = new RegExp("^" + esc + "(?:\\\\s|\\\\(|$)");
+                const opts = document.querySelectorAll(sel);
+                for (let i = 0; i < opts.length; i++) {
+                    const txt = (opts[i].innerText || opts[i].textContent || "").trim().toUpperCase();
+                    if (re.test(txt)) {
+                        let p = opts[i].parentElement;
+                        let scrollTop = 0;
                         while (p && p !== document.body) {
-                            if (p.scrollHeight > p.clientHeight + 10) {
-                                const before = p.scrollTop;
-                                p.scrollTop = before + 320;
-                                return p.scrollTop !== before;
-                            }
+                            if (p.scrollHeight > p.clientHeight + 10) { scrollTop = p.scrollTop; break; }
                             p = p.parentElement;
                         }
-                        return false;
-                    }"""
-                )
-            except Exception:
-                moved = False
-            time.sleep(0.2)
-            if not moved:
-                break
+                        opts[i].scrollIntoView({ block: "nearest" });
+                        opts[i].click();
+                        return { ok: true, scrollTop };
+                    }
+                }
+                return { ok: false, scrollTop: -1 };
+            }""",
+            [opt_sel, code],
+        )
+        if hit and hit.get("ok"):
+            if hit.get("scrollTop", -1) >= 0:
+                _UNIT_SCROLL_CACHE[code] = float(hit["scrollTop"])
+            time.sleep(_sp("settle"))
+            return True
+        return False
 
-    return _try_click_exact()
+    if _try_click_js():
+        return True
+
+    # Jump straight to cached scrollTop for this unit code (massive speedup on line 2+!)
+    cached = _UNIT_SCROLL_CACHE.get(code)
+    if cached is not None:
+        page.evaluate(
+            """([sel, top]) => {
+                const first = document.querySelector(sel);
+                if (!first) return;
+                let p = first.parentElement;
+                while (p && p !== document.body) {
+                    if (p.scrollHeight > p.clientHeight + 10) { p.scrollTop = top; break; }
+                    p = p.parentElement;
+                }
+            }""",
+            [opt_sel, cached],
+        )
+        time.sleep(_sp("poll"))
+        if _try_click_js():
+            return True
+
+    # Single fast scan starting from top (no Python sleep loop overhead)
+    page.evaluate(
+        """sel => {
+            const first = document.querySelector(sel);
+            if (!first) return;
+            let p = first.parentElement;
+            while (p && p !== document.body) {
+                if (p.scrollHeight > p.clientHeight + 10) { p.scrollTop = 0; break; }
+                p = p.parentElement;
+            }
+        }""",
+        opt_sel,
+    )
+    time.sleep(_sp("poll"))
+    for _ in range(55):
+        if _try_click_js():
+            return True
+        moved = page.evaluate(
+            """sel => {
+                const first = document.querySelector(sel);
+                if (!first) return false;
+                let p = first.parentElement;
+                while (p && p !== document.body) {
+                    if (p.scrollHeight > p.clientHeight + 10) {
+                        const before = p.scrollTop;
+                        p.scrollTop = before + Math.max(280, Math.floor(p.clientHeight * 0.85));
+                        return p.scrollTop !== before;
+                    }
+                    p = p.parentElement;
+                }
+                return false;
+            }""",
+            opt_sel,
+        )
+        if not moved:
+            break
+        time.sleep(_sp("poll"))
+
+    return _try_click_js()
 
 
 def _select_fluent_control(page: Page, control, option_text: str, timeout: int = 7000, code_exact: bool = False) -> bool:
     control.wait_for(state="visible", timeout=10000)
     _open_fluent_control(control)
-    time.sleep(0.35)
+    time.sleep(_sp("combo"))
     if pick_fluent_option(page, option_text, timeout=timeout, code_exact=code_exact):
-        time.sleep(0.3)
+        time.sleep(_sp("settle"))
         return True
-    # Fallback: type inside ComboBox input if present (never press Escape inside ms-Panel!)
     inp = control.locator("input.ms-ComboBox-Input").first
     if inp.count() > 0 and inp.is_visible():
         inp.click()
         inp.fill(option_text)
-        time.sleep(0.6)
+        time.sleep(_sp("combo"))
         if pick_fluent_option(page, option_text, timeout=timeout, code_exact=code_exact):
-            time.sleep(0.3)
+            time.sleep(_sp("settle"))
             return True
     return False
 
@@ -881,35 +999,39 @@ def set_issue_datetime_step1(page: Page, date_time_issued_iso: str, log_fn=log) 
     return target_cairo
 
 
-def start_new_simple_invoice_v1(
-    page: Page,
-    doc: Optional[dict] = None,
-    issue_mode: Optional[str] = None,
-    log_fn=log,
-) -> Optional[datetime]:
+def _open_new_invoice_only(page: Page, reuse_spa: bool = True, log_fn=log) -> None:
+    """Open /newDocument (reusing the already-mounted SPA when possible) and launch a v1.0 simple invoice."""
     log_fn("1/4 فتح وثيقة جديدة (فاتورة v1.0 بسيطة)...")
     already_ready = False
-    try:
-        if "/newdocument" in (page.url or "").lower():
-            nd = page.locator(".newDocumentPart")
-            if nd.count() > 0 and nd.first.is_visible():
-                already_ready = True
-    except Exception:
-        already_ready = False
+    if reuse_spa:
+        try:
+            if "/newdocument" in (page.url or "").lower():
+                nd_probe = page.locator(".newDocumentPart")
+                if nd_probe.count() > 0 and nd_probe.first.is_visible():
+                    already_ready = True
+                else:
+                    # Might be on the 'مسودة' tab inside /newDocument — bounce back to 'وثيقة جديدة'
+                    new_tab = page.locator("button[role='tab'].ms-Pivot-link").filter(has_text="وثيقة جديدة").first
+                    if new_tab.count() > 0 and new_tab.is_visible():
+                        new_tab.click()
+                        already_ready = _wait_until(
+                            lambda: nd_probe.count() > 0 and nd_probe.first.is_visible(),
+                            timeout_sec=2.5,
+                        )
+        except Exception:
+            already_ready = False
 
     if not already_ready:
-        _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+        _safe_goto(page, f"{PORTAL_BASE}/newDocument")
         if _is_login_url(page.url):
             wait_for_login(page, log_fn=log_fn)
             if "/newdocument" not in (page.url or "").lower():
-                _safe_goto(page, f"{PORTAL_BASE}/newdocument")
+                _safe_goto(page, f"{PORTAL_BASE}/newDocument")
         _ensure_arabic(page, log_fn=log_fn)
 
     nd = page.locator(".newDocumentPart").first
     nd.wait_for(state="visible", timeout=25000)
-    time.sleep(0.8)
 
-    # Version ComboBox inside .newDocumentPart (index 0 = نوع المستند, index 1 = نسخة الوثيقة)
     combos = nd.locator(".ms-ComboBox")
     ver_combo = combos.nth(1) if combos.count() >= 2 else nd.locator(".ms-ComboBox").last
     ver_inp = ver_combo.locator("input.ms-ComboBox-Input").first
@@ -918,34 +1040,22 @@ def start_new_simple_invoice_v1(
         if not _select_fluent_control(page, ver_combo, "v 1.0"):
             raise RuntimeError("تعذر اختيار نسخة الوثيقة v 1.0")
 
-    # Subtype Dropdown inside .DocumentSubTypeSelector
     subtype_dd = page.locator(".DocumentSubTypeSelector .ms-Dropdown").first
     cur_sub = subtype_dd.inner_text() if subtype_dd.count() > 0 else ""
     if "بسيطة" not in cur_sub:
         if not _select_fluent_control(page, subtype_dd, "فاتورة بسيطة"):
             raise RuntimeError("تعذر اختيار النوع الفرعي (فاتورة بسيطة)")
 
-    time.sleep(0.4)
-    # Click enabled Start button ("ابدأ") — ignore the disabled template Start button (.is-disabled)
     start_btn = page.locator("button.ms-Button--primary:not(.is-disabled)").filter(has_text="ابدأ").first
     start_btn.wait_for(state="visible", timeout=10000)
     start_btn.click()
 
     page.wait_for_url("**/documentSubmission**", timeout=25000)
     page.locator("button#wizard_BasicInfo[role='tab']").first.wait_for(state="visible", timeout=25000)
-    time.sleep(0.8)
+    time.sleep(_sp("settle"))
 
-    # Step 1: leave internalID & Service Delivery Date untouched; strictly apply Excel/manual issue date & time
-    target_cairo: Optional[datetime] = None
-    dt_iso = str((doc or {}).get("dateTimeIssued") or "").strip()
-    mode_norm = str(issue_mode or "").strip().lower()
-    if mode_norm == "auto":
-        log_fn("  تاريخ الإصدار مضبوط تلقائي (auto) — سيتم ترك تاريخ البوابة الافتراضي.")
-    elif dt_iso:
-        target_cairo = set_issue_datetime_step1(page, dt_iso, log_fn=log_fn)
-    elif mode_norm == "manual":
-        raise RuntimeError("الفاتورة مضبوطة بتاريخ يدوي (manual) لكن dateTimeIssued فارغ في الطلب.")
 
+def _continue_from_step1(page: Page) -> None:
     _click_wizard_continue(page)
     try:
         page.locator("div.receiver .edit_address button.ms-pencilIcon").first.wait_for(state="visible", timeout=20000)
@@ -965,18 +1075,594 @@ def start_new_simple_invoice_v1(
         if err_msgs:
             raise RuntimeError(f"رفضت البوابة الانتقال من الخطوة 1: {' | '.join(err_msgs)[:400]}")
         raise
-    time.sleep(0.6)
-    return target_cairo
+    time.sleep(_sp("settle"))
 
 
-def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
+def _build_default_workflows() -> list[dict[str, Any]]:
+    if DEFAULT_WORKFLOWS_FILE.exists():
+        loaded = load_workflows(DEFAULT_WORKFLOWS_FILE)
+        if loaded:
+            return loaded
+    return [
+        {
+            "id": "portal_create_draft",
+            "name": "فاتورة بسيطة — حفظ كمسودة سريعة (Turbo)",
+            "trigger": "job_draft",
+            "enabled": True,
+            "steps": [
+                {"id": "pd-1", "tool": "open_new_invoice_v1", "label": "فتح فاتورة جديدة v1.0 بسيطة", "params": {"reuseSpa": True}, "enabled": True},
+                {"id": "pd-2", "tool": "apply_issue_datetime", "label": "ضبط تاريخ ووقت الإصدار (بدون لمس التسليم)", "params": {"strict": True}, "enabled": True},
+                {"id": "pd-3", "tool": "continue_wizard", "label": "الانتقال لبيانات المشتري", "params": {}, "enabled": True},
+                {"id": "pd-4", "tool": "fill_buyer_and_address", "label": "تعبئة المشتري والعنوان", "params": {}, "enabled": True},
+                {"id": "pd-5", "tool": "fill_line_items", "label": "إضافة الأصناف والوحدات والضرائب", "params": {}, "enabled": True},
+                {"id": "pd-6", "tool": "save_draft_fast", "label": "حفظ الفاتورة كمسودة جاهزة", "params": {}, "enabled": True},
+                {"id": "pd-7", "tool": "report_job_ack", "label": "إرسال تأكيد الإنجاز (ACK)", "params": {}, "enabled": True},
+                {"id": "pd-8", "tool": "close_to_new_document", "label": "العودة السريعة لصفحة وثيقة جديدة", "params": {}, "enabled": True},
+            ],
+        },
+        {
+            "id": "portal_create_and_sign",
+            "name": "فاتورة بسيطة — توقيع وإرسال مباشر",
+            "trigger": "job_sign",
+            "enabled": True,
+            "steps": [
+                {"id": "ps-1", "tool": "open_new_invoice_v1", "label": "فتح فاتورة جديدة v1.0 بسيطة", "params": {"reuseSpa": True}, "enabled": True},
+                {"id": "ps-2", "tool": "apply_issue_datetime", "label": "ضبط تاريخ ووقت الإصدار (بدون لمس التسليم)", "params": {"strict": True}, "enabled": True},
+                {"id": "ps-3", "tool": "continue_wizard", "label": "الانتقال لبيانات المشتري", "params": {}, "enabled": True},
+                {"id": "ps-4", "tool": "fill_buyer_and_address", "label": "تعبئة المشتري والعنوان", "params": {}, "enabled": True},
+                {"id": "ps-5", "tool": "fill_line_items", "label": "إضافة الأصناف والوحدات والضرائب", "params": {}, "enabled": True},
+                {"id": "ps-6", "tool": "sign_and_submit_manual", "label": "تسجيل وإرسال (توقيع يدوي)", "params": {}, "enabled": True},
+                {"id": "ps-7", "tool": "report_job_ack", "label": "إرسال تأكيد الإنجاز (ACK)", "params": {}, "enabled": True},
+            ],
+        },
+        {
+            "id": "portal_review_drafts",
+            "name": "مراجعة وتصحيح دفعة المسودات (كل 10 فواتير)",
+            "trigger": "batch_review",
+            "enabled": True,
+            "steps": [
+                {"id": "pr-1", "tool": "review_and_fix_batch", "label": "مراجعة ومطابقة وتصحيح دفعة المسودات", "params": {"batchSize": 10}, "enabled": True},
+            ],
+        },
+        {
+            "id": "portal_hourly_reconcile",
+            "name": "المراجع التلقائي كل ساعة (Supervisor)",
+            "trigger": "schedule_hourly",
+            "enabled": True,
+            "steps": [
+                {"id": "hr-1", "tool": "run_reconcile", "label": "استعادة المهام العالقة في الطابور", "params": {"stuckMinutes": 15}, "enabled": True},
+            ],
+        },
+    ]
+
+
+def run_portal_assist(
+    mode: str,
+    max_jobs: int,
+    probe_only: bool,
+    log_fn=log,
+    stop_evt=None,
+    ask_manual_fn=None,
+    review_every: int = 10,
+    speed_profile: str = "turbo",
+    stats_cb=None,
+) -> None:
+    set_speed_profile(speed_profile)
+    if check_live_agent_running():
+        log_fn("⚠ تحذير: ETA-Signing-Agent.exe شغّال حالياً! أوقفه أو اقفله عشان ما يسحبش الفواتير للـ API ويرجع ISFX305.")
+        if ask_manual_fn is None:
+            input("اضغط Enter بعد إيقاف ETA-Signing-Agent.exe للمتابعة... ")
+        else:
+            log_fn("انتظرنا 3 ثواني — لو شغّال اقفله عشان ما يسحبش المهام قبله.")
+            time.sleep(3)
+
+    store = LocalStore()
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    defaults = _build_default_workflows()
+    if not WORKFLOWS_PATH.exists():
+        save_workflows(WORKFLOWS_PATH, defaults)
+
+    runtime_cfg: dict[str, Any] = {
+        "speedProfile": speed_profile,
+        "reviewEvery": review_every,
+        "pollIntervalSeconds": _sp("idle"),
+        "reconcileIntervalMinutes": 60,
+        "reuseBrowserRoute": True,
+    }
+    last_wf_ts = ""
+    last_reconcile_ts = time.time()
+    draft_batch: list[dict] = []
+    timings_ms: list[int] = []
+
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context(
+            user_data_dir=PROFILE_DIR,
+            channel="chrome",
+            headless=False,
+            viewport={"width": 1366, "height": 840},
+            locale="ar-EG",
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            wait_for_login(page, log_fn=log_fn)
+
+            if probe_only:
+                if "/newdocument" not in (page.url or "").lower():
+                    _safe_goto(page, f"{PORTAL_BASE}/newDocument")
+                    time.sleep(1.0)
+                _ensure_arabic(page, log_fn=log_fn)
+                dump_debug(page, "probe_newdocument", "ok")
+                log_fn(f"✓ اكتمل اختبار الدخول وفحص عناصر البوابة وحُفظ التشخيص في: {DEBUG_FILE}")
+                if ask_manual_fn is None:
+                    input("اضغط Enter لإغلاق المتصفح... ")
+                else:
+                    while stop_evt is not None and not stop_evt.is_set():
+                        time.sleep(0.4)
+                return
+
+            erp = ErpQueueClient(store)
+
+            # Sahl-style Workflow Engine handlers bound to this Playwright page
+            def _h_open(params: dict, c: dict):
+                _open_new_invoice_only(
+                    page,
+                    reuse_spa=bool(params.get("reuseSpa", runtime_cfg.get("reuseBrowserRoute", True))),
+                    log_fn=log_fn,
+                )
+
+            def _h_issue_dt(params: dict, c: dict):
+                dt_iso = str((c.get("doc") or {}).get("dateTimeIssued") or "").strip()
+                m = str(c.get("issue_mode") or "").strip().lower()
+                if m == "auto":
+                    log_fn("  تاريخ الإصدار مضبوط تلقائي (auto) — سيتم ترك تاريخ البوابة الافتراضي.")
+                    return "auto"
+                if dt_iso:
+                    applied = set_issue_datetime_step1(page, dt_iso, log_fn=log_fn)
+                    c["applied_dt"] = applied
+                    c["expected_dt"] = dt_iso
+                    return applied.strftime("%d/%m/%Y %I:%M %p").lower()
+                if m == "manual" and params.get("strict", True):
+                    raise RuntimeError("الفاتورة مضبوطة بتاريخ يدوي (manual) لكن dateTimeIssued فارغ في الطلب.")
+                return "default"
+
+            def _h_continue(params: dict, c: dict):
+                _continue_from_step1(page)
+
+            def _h_buyer(params: dict, c: dict):
+                fill_buyer_step(page, c.get("doc") or {}, log_fn=log_fn)
+
+            def _h_lines(params: dict, c: dict):
+                fill_lines_step(page, c.get("doc") or {}, log_fn=log_fn)
+
+            def _h_save_draft(params: dict, c: dict):
+                eta_status, msg, meta = finalize_step(
+                    page, "draft", c["internal_id"], expected_dt_iso=c.get("expected_dt"), log_fn=log_fn
+                )
+                c["eta_status"] = eta_status
+                c["result_msg"] = msg
+                c["meta"] = meta
+                return msg
+
+            def _h_sign(params: dict, c: dict):
+                eta_status, msg, meta = finalize_step(
+                    page, "sign", c["internal_id"], expected_dt_iso=c.get("expected_dt"), log_fn=log_fn
+                )
+                c["eta_status"] = eta_status
+                c["result_msg"] = msg
+                c["meta"] = meta
+                return msg
+
+            def _h_ack(params: dict, c: dict):
+                erp.report_result(
+                    c["job_id"],
+                    {
+                        "status": "completed",
+                        "invoiceStatus": "submitted",
+                        "etaStatus": c.get("eta_status", "PortalDraft"),
+                        "resultPayload": {
+                            "mode": f"PORTAL_{mode.upper()}",
+                            "speedProfile": _ACTIVE_SPEED,
+                            "message": c.get("result_msg", ""),
+                            **(c.get("meta") or {}),
+                        },
+                    },
+                )
+                c["acked"] = True
+
+            def _h_close(params: dict, c: dict):
+                if runtime_cfg.get("reuseBrowserRoute", True):
+                    _close_submission_page(page)
+
+            def _h_review(params: dict, c: dict):
+                if draft_batch:
+                    rep = review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
+                    for item in draft_batch:
+                        store.record_draft(
+                            item["job_id"],
+                            item["internal_id"],
+                            item.get("draft_id", ""),
+                            item.get("portal_internal_id", ""),
+                            review_status="reviewed",
+                        )
+                    draft_batch.clear()
+                    return json.dumps(rep, ensure_ascii=False)
+                return "empty"
+
+            def _h_reconcile(params: dict, c: dict):
+                rep = erp.reconcile(int(params.get("stuckMinutes", 15)))
+                if rep:
+                    log_fn(f"🧭 المراجع التلقائي: {rep.get('summary')}")
+                    return str(rep.get("summary") or "ok")
+                return "offline_or_old_server"
+
+            engine = EtaWorkflowEngine(
+                workflows_path=WORKFLOWS_PATH,
+                handlers={
+                    "open_new_invoice_v1": _h_open,
+                    "apply_issue_datetime": _h_issue_dt,
+                    "continue_wizard": _h_continue,
+                    "fill_buyer_and_address": _h_buyer,
+                    "fill_line_items": _h_lines,
+                    "save_draft_fast": _h_save_draft,
+                    "sign_and_submit_manual": _h_sign,
+                    "close_to_new_document": _h_close,
+                    "report_job_ack": _h_ack,
+                    "review_and_fix_batch": _h_review,
+                    "run_reconcile": _h_reconcile,
+                },
+                log_fn=log_fn,
+                default_workflows=defaults,
+            )
+
+            def _apply_remote_sync(last_run=None, cmd_ack=None):
+                nonlocal last_wf_ts
+                sync_res = erp.sync(mode, last_run=last_run, command_ack=cmd_ack)
+                if not sync_res:
+                    return
+                rcfg = sync_res.get("config") or {}
+                if isinstance(rcfg, dict):
+                    for k in ("speedProfile", "reviewEvery", "pollIntervalSeconds", "reconcileIntervalMinutes", "reuseBrowserRoute"):
+                        if k in rcfg and rcfg[k] is not None:
+                            runtime_cfg[k] = rcfg[k]
+                    if rcfg.get("speedProfile") in SPEED_PROFILES:
+                        set_speed_profile(rcfg["speedProfile"])
+                rwfs = sync_res.get("workflows")
+                rwf_ts = str(sync_res.get("workflowsUpdatedAt") or "")
+                if isinstance(rwfs, list) and rwfs and rwf_ts != last_wf_ts:
+                    save_workflows(WORKFLOWS_PATH, rwfs)
+                    last_wf_ts = rwf_ts
+                    log_fn(f"🔄 تمت مزامنة {len(rwfs)} Workflows من لوحة التحكم (السرعة: {_ACTIVE_SPEED}).")
+                for cmd in sync_res.get("commands") or []:
+                    cid = str(cmd.get("id") or "")
+                    kind = str(cmd.get("kind") or "")
+                    try:
+                        if kind == "review_now":
+                            engine.execute_workflow("portal_review_drafts", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                            erp.sync(mode, last_run=engine.last_run, command_ack={"id": cid, "status": "done", "message": "تمت المراجعة"})
+                        elif kind == "reconcile_now":
+                            engine.execute_workflow("portal_hourly_reconcile", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                            erp.sync(mode, last_run=engine.last_run, command_ack={"id": cid, "status": "done", "message": "تمت المراجعة الدورية"})
+                    except Exception as c_exc:
+                        erp.sync(mode, command_ack={"id": cid, "status": "failed", "message": str(c_exc)[:300]})
+
+            _apply_remote_sync()
+            log_fn(
+                f"⚡ جاهز (Sahl-Style Engine | السرعة: {_ACTIVE_SPEED} | مراجعة كل: {runtime_cfg['reviewEvery']} مسودة) ← {erp.server_url}"
+            )
+
+            done = 0
+            while (max_jobs <= 0 or done < max_jobs) and not (stop_evt is not None and stop_evt.is_set()):
+                # Hourly Supervisor Reconciler
+                rec_mins = max(5, int(runtime_cfg.get("reconcileIntervalMinutes", 60)))
+                if time.time() - last_reconcile_ts >= rec_mins * 60:
+                    last_reconcile_ts = time.time()
+                    try:
+                        engine.execute_workflow("portal_hourly_reconcile", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                    except Exception as r_exc:
+                        log_fn(f"! تحذير المراجع التلقائي: {r_exc}")
+
+                job = erp.claim_next_job()
+                if not job:
+                    if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
+                        engine.execute_workflow("portal_review_drafts", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                        _apply_remote_sync(last_run=engine.last_run)
+                    else:
+                        _apply_remote_sync()
+                    idle_s = max(1.0, float(runtime_cfg.get("pollIntervalSeconds", _sp("idle"))))
+                    log_fn(f"لا توجد فواتير منتظرة... فحص خلال {idle_s:.0f} ثانية.")
+                    steps_n = max(1, int(idle_s / 0.25))
+                    for _ in range(steps_n):
+                        if stop_evt is not None and stop_evt.is_set():
+                            break
+                        time.sleep(0.25)
+                    continue
+
+                job_id = job["id"]
+                internal_id = job.get("invoiceInternalId", "")
+                issue_mode = job.get("issueMode")
+                doc = job.get("etaPayload") or {}
+                wf_id = "portal_create_draft" if mode == "draft" else "portal_create_and_sign"
+                log_fn(f"▶ [{_ACTIVE_SPEED}] فاتورة {internal_id} ({wf_id})")
+
+                j_ctx: dict[str, Any] = {
+                    "job_id": job_id,
+                    "internal_id": internal_id,
+                    "issue_mode": issue_mode,
+                    "doc": doc,
+                    "speed_profile": _ACTIVE_SPEED,
+                    "acked": False,
+                }
+                try:
+                    run_state = engine.execute_workflow(wf_id, j_ctx, stop_evt=stop_evt)
+                    dur_ms = int(run_state.get("totalDurationMs") or 0)
+                    timings_ms.append(dur_ms)
+                    avg_s = sum(timings_ms) / len(timings_ms) / 1000.0
+                    meta = j_ctx.get("meta") or {}
+                    if not j_ctx.get("acked"):
+                        _h_ack({}, j_ctx)
+
+                    log_fn(f"⚡ {internal_id}: اكتملت في {dur_ms / 1000.0:.1f} ثانية (المتوسط: {avg_s:.1f} ث)")
+                    if stats_cb is not None:
+                        stats_cb(done + 1, avg_s, dur_ms / 1000.0)
+
+                    store.log_job(job_id, internal_id, "submitted", meta.get("draftId", ""), f"{dur_ms}ms | {j_ctx.get('result_msg', '')}")
+                    if mode == "draft":
+                        store.record_draft(
+                            job_id,
+                            internal_id,
+                            meta.get("draftId", ""),
+                            meta.get("portalInternalId", ""),
+                            duration_ms=dur_ms,
+                            review_status="pending",
+                        )
+                        draft_batch.append(
+                            {
+                                "job_id": job_id,
+                                "internal_id": internal_id,
+                                "draft_id": meta.get("draftId", ""),
+                                "portal_internal_id": meta.get("portalInternalId", ""),
+                                "issue_mode": issue_mode,
+                                "expected_doc": doc,
+                            }
+                        )
+                        rev_every = int(runtime_cfg.get("reviewEvery", review_every))
+                        if rev_every > 0 and len(draft_batch) >= rev_every:
+                            engine.execute_workflow("portal_review_drafts", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                    _apply_remote_sync(last_run=run_state)
+                    done += 1
+                except Exception as exc:
+                    err = str(exc)
+                    log_fn(f"✗ توقف عند {internal_id}: {err}")
+                    dump_debug(page, internal_id, err)
+                    _apply_remote_sync(last_run=engine.last_run)
+                    log_fn("ℹ يمكنك إكمال الفاتورة يدوياً في Chrome المفتوح الآن.")
+                    if ask_manual_fn is not None:
+                        choice = ask_manual_fn(internal_id, err)
+                    else:
+                        choice = input("اكتب 's' لو كملتها وأرسلتها يدوياً، أو اضغط Enter لتسجيلها كـ failed: ").strip().lower()
+                    if choice == "s":
+                        erp.report_result(
+                            job_id,
+                            {
+                                "status": "completed",
+                                "invoiceStatus": "submitted",
+                                "etaStatus": "PortalManualFinish",
+                                "resultPayload": {"mode": "PORTAL_MANUAL_FINISH"},
+                            },
+                        )
+                        log_fn(f"✓ تم تسجيل {internal_id} كمرسلة يدوياً.")
+                    else:
+                        erp.report_result(
+                            job_id,
+                            {
+                                "status": "failed",
+                                "invoiceStatus": "failed",
+                                "errorMessage": f"Portal Assist: {err}"[:900],
+                            },
+                        )
+                        log_fn(f"✗ تم تسجيل {internal_id} كـ failed.")
+                    done += 1
+
+            if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
+                engine.execute_workflow("portal_review_drafts", {"speed_profile": _ACTIVE_SPEED}, stop_evt=stop_evt)
+                _apply_remote_sync(last_run=engine.last_run)
+            log_fn("تم إيقاف المساعد.")
+        finally:
+            ctx.close()
+
+
+def run_gui() -> None:
+    import queue
+    import threading
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    root = tk.Tk()
+    root.title("ETA Portal Assist v2 — محرك Sahl السريع (Turbo)")
+    root.geometry("820x600")
+
+    log_q: "queue.Queue[str]" = queue.Queue()
+    stop_evt = threading.Event()
+    worker_ref: dict[str, Optional[threading.Thread]] = {"t": None}
+
+    def ui_log(msg: str) -> None:
+        log_q.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def update_stats(count: int, avg_s: float, last_s: float) -> None:
+        root.after(0, lambda: stats_var.set(f"المكتمل: {count} | آخر فاتورة: {last_s:.1f} ث | المتوسط: {avg_s:.1f} ث/فاتورة"))
+
+    def ask_manual(internal_id: str, err: str) -> str:
+        ev = threading.Event()
+        ans = {"v": "f"}
+
+        def _prompt():
+            ok = messagebox.askyesno(
+                f"توقف عند {internal_id}",
+                f"حدث توقف:\n{err[:300]}\n\n"
+                "هل أكملت الفاتورة وأرسلتها يدوياً في نافذة Chrome؟\n"
+                "• نعم = تسجيلها كمُرسلة\n"
+                "• لا = تسجيلها كـ failed",
+                parent=root,
+            )
+            ans["v"] = "s" if ok else "f"
+            ev.set()
+
+        root.after(0, _prompt)
+        ev.wait()
+        return ans["v"]
+
+    header = ttk.Frame(root)
+    header.pack(fill="x", padx=12, pady=(12, 4))
+    ttk.Label(header, text="ETA Portal Assist v2 — Turbo Studio", font=("Segoe UI", 13, "bold")).pack(side="right")
+    status_var = tk.StringVar(value="متوقف")
+    ttk.Label(header, textvariable=status_var, font=("Segoe UI", 10, "bold")).pack(side="left")
+
+    stats_var = tk.StringVar(value="المكتمل: 0 | آخر فاتورة: — | المتوسط: —")
+    ttk.Label(root, textvariable=stats_var, foreground="#047857", font=("Segoe UI", 9, "bold")).pack(anchor="e", padx=14, pady=(0, 4))
+
+    opts = ttk.LabelFrame(root, text="الإعدادات (تتزامن تلقائياً مع صفحة /workflows)")
+    opts.pack(fill="x", padx=12, pady=6)
+    mode_var = tk.StringVar(value="draft")
+    speed_var = tk.StringVar(value="turbo")
+    review_var = tk.StringVar(value="10")
+    ttk.Radiobutton(opts, text="حفظ كمسودات سريعة + مراجعة وتصحيح تلقائي (موصى به — وقّع 10 بـ PIN واحد)", variable=mode_var, value="draft").pack(anchor="e", padx=10, pady=2)
+    ttk.Radiobutton(opts, text="توقيع مباشر فاتورة بفاتورة (أنت تختار الشهادة وتدخل الـ PIN)", variable=mode_var, value="sign").pack(anchor="e", padx=10, pady=2)
+
+    row2 = ttk.Frame(opts)
+    row2.pack(fill="x", padx=10, pady=(4, 6))
+    ttk.Label(row2, text="السرعة:").pack(side="right", padx=(6, 2))
+    ttk.Combobox(row2, textvariable=speed_var, values=["turbo", "balanced", "safe"], state="readonly", width=11).pack(side="right", padx=4)
+    ttk.Label(row2, text="مراجعة كل (مسودة):").pack(side="right", padx=(14, 2))
+    ttk.Entry(row2, textvariable=review_var, width=5, justify="center").pack(side="right", padx=4)
+    ttk.Label(row2, text="لا يُحفظ الباسورد أو الـ PIN محلياً.", foreground="#666", font=("Segoe UI", 8)).pack(side="left")
+
+    btns = ttk.Frame(root)
+    btns.pack(fill="x", padx=12, pady=6)
+
+    def start_job(probe_only: bool = False) -> None:
+        t = worker_ref["t"]
+        if t and t.is_alive():
+            return
+        stop_evt.clear()
+        status_var.set("جاري التشغيل..." if not probe_only else "اختبار الدخول...")
+        start_btn.config(state="disabled")
+        probe_btn.config(state="disabled")
+        stop_btn.config(state="normal")
+        mode = mode_var.get()
+        spd = speed_var.get()
+        try:
+            rev = max(0, int(review_var.get().strip() or "10"))
+        except ValueError:
+            rev = 10
+
+        def _target():
+            try:
+                run_portal_assist(
+                    mode,
+                    10 if mode == "draft" else 5,
+                    probe_only,
+                    log_fn=ui_log,
+                    stop_evt=stop_evt,
+                    ask_manual_fn=ask_manual,
+                    review_every=rev,
+                    speed_profile=spd,
+                    stats_cb=update_stats,
+                )
+            except Exception as exc:
+                ui_log(f"✗ خطأ: {exc}")
+            finally:
+                root.after(0, lambda: (
+                    status_var.set("متوقف"),
+                    start_btn.config(state="normal"),
+                    probe_btn.config(state="normal"),
+                    stop_btn.config(state="disabled"),
+                ))
+
+        wt = threading.Thread(target=_target, daemon=True)
+        worker_ref["t"] = wt
+        wt.start()
+
+    def stop_job() -> None:
+        stop_evt.set()
+        ui_log("جاري الإيقاف...")
+
+    start_btn = ttk.Button(btns, text="بدء التشغيل (Turbo)", command=lambda: start_job(False))
+    start_btn.pack(side="right", padx=4)
+    probe_btn = ttk.Button(btns, text="اختبار الدخول وفحص البوابة", command=lambda: start_job(True))
+    probe_btn.pack(side="right", padx=4)
+    stop_btn = ttk.Button(btns, text="إيقاف", command=stop_job, state="disabled")
+    stop_btn.pack(side="right", padx=4)
+
+    log_frame = ttk.LabelFrame(root, text="سجل النشاط والسرعة")
+    log_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+    txt = tk.Text(log_frame, wrap="word", font=("Segoe UI", 10))
+    txt.pack(fill="both", expand=True, padx=6, pady=6)
+    txt.tag_configure("rtl", justify="right")
+
+    def drain() -> None:
+        while not log_q.empty():
+            line = log_q.get_nowait()
+            txt.insert("end", line + "\n", "rtl")
+            txt.see("end")
+        root.after(150, drain)
+
+    def on_close() -> None:
+        stop_evt.set()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    ui_log("⚡ جاهز! تم تفعيل محرك Sahl السريع (Turbo) + المزامنة عن بُعد + مراجعة كل 10 مسودات.")
+    drain()
+    root.mainloop()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ETA Portal Assist v2 — Sahl-Style Fast Workflow Engine")
+    parser.add_argument("--mode", choices=["draft", "sign"], default="draft")
+    parser.add_argument("--max-jobs", type=int, default=10)
+    parser.add_argument("--review-every", type=int, default=10, help="Auto-review & fix saved drafts after every N drafts (draft mode)")
+    parser.add_argument("--speed", choices=["turbo", "balanced", "safe"], default="turbo", help="Execution speed profile")
+    parser.add_argument("--probe", action="store_true", help="Open portal, login once, dump DOM snapshot")
+    parser.add_argument("--menu", action="store_true", help="Interactive CLI menu")
+    parser.add_argument("--gui", action="store_true", help="Launch clean Arabic Studio GUI")
+    args = parser.parse_args()
+
+    if args.gui:
+        run_gui()
+        return
+
+    mode = args.mode
+    max_jobs = args.max_jobs
+    probe = args.probe
+
+    if args.menu:
+        print("=" * 60)
+        print("  ETA Portal Assist v2 (Sahl-Style Turbo Workflow Engine)")
+        print("=" * 60)
+        print("تأكد إن برنامج ETA-Signing-Agent.exe متوقف قبل المتابعة.\n")
+        print("  1 - حفظ كمسودات سريعة + مراجعة كل 10 (موصى به)")
+        print("  2 - توقيع مباشر فاتورة بفاتورة")
+        print("  3 - اختبار تسجيل الدخول وفحص عناصر البوابة (بدون سحب فواتير)\n")
+        choice = input("اكتب 1 أو 2 أو 3 واضغط Enter: ").strip()
+        if choice == "1":
+            mode, max_jobs, probe = "draft", 10, False
+        elif choice == "2":
+            mode, max_jobs, probe = "sign", 5, False
+        elif choice == "3":
+            mode, max_jobs, probe = "draft", 1, True
+        else:
+            print("اختيار غير صحيح.")
+            return
+
+    run_portal_assist(mode, max_jobs, probe, review_every=args.review_every, speed_profile=args.speed)
+
+
+def fill_buyer_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> None:
     log_fn("2/4 تعبئة بيانات المشتري والعنوان...")
     receiver = doc.get("receiver") or {}
     buyer_type = str(receiver.get("type") or "P").upper()
-    # Portal ComboBox options use no hamza: اعمال / شخص / اجنبي
     type_label = {"P": "شخص", "B": "اعمال", "F": "اجنبي"}.get(buyer_type, "شخص")
 
-    # All 4 wizard tabpanels stay mounted in DOM — pick the interactive Step 2 .receiver (has .edit_address)
     buyer_box = page.locator("div.receiver").filter(has=page.locator(".edit_address")).first
     buyer_box.wait_for(state="visible", timeout=15000)
 
@@ -985,7 +1671,7 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
     if cur_type != norm_ar(type_label):
         if not _select_fluent_control(page, type_combo, type_label):
             raise RuntimeError(f"تعذر تغيير نوع المشتري إلى: {type_label}")
-        time.sleep(0.6)
+        time.sleep(_sp("settle"))
 
     buyer_name = str(receiver.get("name") or "").strip()
     buyer_id = str(receiver.get("id") or "").strip()
@@ -995,75 +1681,74 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
         reg_inp = buyer_box.locator(".issuer_line input.ms-TextField-field").first
         reg_inp.fill(buyer_id)
         buyer_box.locator("button.btn-search").first.click()
-        time.sleep(1.8)
+        _wait_until(
+            lambda: (buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first.input_value() or "").strip() != "",
+            timeout_sec=3.0,
+        )
     else:
-        # For P (شخص): lower .ViewIDField input starts disabled until upper search + بحث runs
         if buyer_id:
             search_nid = buyer_box.locator(".issuer_line input.ms-TextField-field[placeholder*='الرقم القومي'], .issuer_line input.ms-TextField-field[maxlength='14']").first
             if search_nid.count() > 0 and search_nid.is_visible():
-                search_nid.click()
                 search_nid.fill(buyer_id)
                 buyer_box.locator("button.btn-search").first.click()
-                time.sleep(1.5)
+                name_inp_probe = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
+                _wait_until(lambda: name_inp_probe.is_visible() and name_inp_probe.is_enabled(), timeout_sec=3.0)
         if buyer_name:
             name_inp = buyer_box.locator(".ms-TextField.nameField input.ms-TextField-field").first
             name_inp.wait_for(state="visible", timeout=10000)
-            name_inp.click()
-            name_inp.fill(buyer_name)
+            if (name_inp.input_value() or "").strip() != buyer_name:
+                name_inp.fill(buyer_name)
 
     # Open address drawer (عنوان المشتري)
     buyer_box.locator(".edit_address button.ms-pencilIcon").first.click()
     panel = page.locator(".ms-Panel .ms-Panel-main").last
     panel.wait_for(state="visible", timeout=12000)
-    time.sleep(0.6)
+    time.sleep(_sp("drawer"))
 
     gov = str(addr.get("governate") or "").strip()
     city = str(addr.get("regionCity") or "").strip()
     street = str(addr.get("street") or city or "الشارع الرئيسي").strip()
     bldg = str(addr.get("buildingNumber") or "1").strip()
 
-    # Country ComboBox (index 0). Selecting مصر dynamically converts Gov & City into ComboBoxes!
     country_combo = panel.locator(".ms-ComboBox").nth(0)
     cur_country = norm_ar(country_combo.locator("input.ms-ComboBox-Input").first.input_value())
     if cur_country != norm_ar("مصر"):
         if not _select_fluent_control(page, country_combo, "مصر"):
             raise RuntimeError("تعذر اختيار الدولة: مصر")
 
-    # Wait until Governorate & City become .ms-ComboBox (total >= 3 ComboBoxes)
-    deadline = time.time() + 8
-    while time.time() < deadline:
-        if panel.locator(".ms-ComboBox").count() >= 3:
-            break
-        time.sleep(0.25)
-    if panel.locator(".ms-ComboBox").count() < 3:
+    if not _wait_until(lambda: panel.locator(".ms-ComboBox").count() >= 3, timeout_sec=8.0):
         raise RuntimeError("لم تتحول حقول المحافظة والمدينة لقوائم بعد اختيار مصر.")
 
     if gov:
-        if not _select_fluent_control(page, panel.locator(".ms-ComboBox").nth(1), gov):
-            raise RuntimeError(f"تعذر اختيار المحافظة: {gov}")
-        time.sleep(0.7)
+        gov_combo = panel.locator(".ms-ComboBox").nth(1)
+        cur_gov = norm_ar((gov_combo.locator("input.ms-ComboBox-Input").first.input_value() or ""))
+        if cur_gov != norm_ar(gov):
+            if not _select_fluent_control(page, gov_combo, gov):
+                raise RuntimeError(f"تعذر اختيار المحافظة: {gov}")
+            time.sleep(_sp("combo"))
     if city:
-        if not _select_fluent_control(page, panel.locator(".ms-ComboBox").nth(2), city):
-            raise RuntimeError(f"تعذر اختيار المدينة: {city}")
-        time.sleep(0.4)
+        city_combo = panel.locator(".ms-ComboBox").nth(2)
+        cur_city = norm_ar((city_combo.locator("input.ms-ComboBox-Input").first.input_value() or ""))
+        if cur_city != norm_ar(city):
+            if not _select_fluent_control(page, city_combo, city):
+                raise RuntimeError(f"تعذر اختيار المدينة: {city}")
+            time.sleep(_sp("settle"))
 
-    # Fill by exact Fluent UI <label> (order after مصر is: 0=رقم المبنى, 1=الدور, 2=الشقة, 3=اسم الشارع)
     _fill_panel_field(panel, r"^\s*رقم المبنى", bldg, fallback_idx=0)
     _fill_panel_field(panel, r"^\s*اسم الشارع\s*\*?\s*$", street, fallback_idx=3)
-    time.sleep(0.3)
-    # Never press Enter inside .ms-Panel (triggers draft save check HTTP 400); click حفظ directly
     save_btn = panel.locator(".ms-Panel-footer button.ms-Button--primary:not(.is-disabled)").first
     save_btn.wait_for(state="visible", timeout=8000)
     save_btn.click()
     panel.wait_for(state="hidden", timeout=10000)
-    time.sleep(0.6)
+    time.sleep(_sp("settle"))
 
-    _click_wizard_continue(page)
-    page.locator("div.documentSubmission_lineItems").first.wait_for(state="visible", timeout=20000)
-    time.sleep(0.6)
+    if advance:
+        _click_wizard_continue(page)
+        page.locator("div.documentSubmission_lineItems").first.wait_for(state="visible", timeout=20000)
+        time.sleep(_sp("settle"))
 
 
-def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
+def fill_lines_step(page: Page, doc: dict, log_fn=log, advance: bool = True) -> None:
     lines = doc.get("invoiceLines") or []
     log_fn(f"3/4 إضافة البنود ({len(lines)} بند)...")
 
@@ -1079,82 +1764,57 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
         disc_rate = float((line.get("discount") or {}).get("rate") or 0)
         log_fn(f"  - بند {idx}/{len(lines)}: {item_code} × {qty} @ {unit_price} ({unit_type})")
 
-        # Ensure any previous drawer finished closing before opening a new line item drawer
         open_panels = page.locator(".ms-Panel .ms-Panel-main")
         if open_panels.count() > 0 and open_panels.first.is_visible():
             open_panels.first.wait_for(state="hidden", timeout=8000)
-            time.sleep(0.3)
 
-        # Click top command bar "+ اضافة تفاصيل" button
         add_detail_btn = items_section.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
         if add_detail_btn.count() == 0:
             add_detail_btn = page.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
-        add_detail_btn.scroll_into_view_if_needed()
         add_detail_btn.click()
 
         panel = page.locator(".ms-Panel .ms-Panel-main").last
         panel.wait_for(state="visible", timeout=12000)
-        time.sleep(0.6)
+        time.sleep(_sp("drawer"))
 
-        # Code type dropdown (index 0: GS1 / EGS)
         code_dd = panel.locator(".ms-Dropdown").nth(0)
         if item_type == "EGS" and "EGS" not in code_dd.inner_text().upper():
             if not _select_fluent_control(page, code_dd, "EGS", code_exact=True):
                 raise RuntimeError("تعذر تحويل نوع الكود من GS1 إلى EGS")
-            time.sleep(0.8)
+            time.sleep(_sp("settle"))
 
-        # EGS search requires "<RIN>-<suffix>" (strip leading "EG-"), then click magnifying glass button!
-        search_query = item_code
-        if item_type == "EGS" and search_query.upper().startswith("EG-"):
-            search_query = search_query[3:]
-        item_combo = panel.locator(".ms-ComboBox").nth(0)
-        item_inp = item_combo.locator("input.ms-ComboBox-Input").first
-        item_inp.click()
+        search_query = item_code[3:] if (item_type == "EGS" and item_code.upper().startswith("EG-")) else item_code
+        item_inp = panel.locator(".ms-ComboBox").nth(0).locator("input.ms-ComboBox-Input").first
         item_inp.fill(search_query)
-        time.sleep(0.3)
 
-        # Primary button inside .ms-Panel-content is the search magnifying glass button
         search_btn = panel.locator(".ms-Panel-content button.ms-Button--primary").first
         search_btn.click()
-        time.sleep(0.8)
-
-        # Select matching option from .ms-Callout
         if not pick_fluent_option(page, item_code, timeout=9000):
             if not pick_fluent_option(page, search_query, timeout=4000):
                 raise RuntimeError(f"لم يُعثر على الصنف في البوابة بعد البحث بـ {search_query}")
-        time.sleep(0.8)
+        time.sleep(_sp("settle"))
 
-        # Quantity (#1_quantity_fields is stable; label fallback for safety)
         qty_inp = panel.locator("[id='1_quantity_fields']").first
         if qty_inp.count() > 0 and qty_inp.is_visible():
-            qty_inp.scroll_into_view_if_needed()
-            qty_inp.click()
             qty_inp.fill(qty)
         else:
             _fill_panel_field(panel, r"^\s*الكمية", qty, fallback_idx=2)
 
-        # Unit Type ComboBox (index 1 inside .ms-Panel) — scroll virtualized list for exact code prefix
         unit_combo = panel.locator(".ms-ComboBox").nth(1)
         if not _select_unit_type(page, unit_combo, unit_type):
             raise RuntimeError(f"تعذر اختيار نوع الوحدة: {unit_type}")
 
-        # Unit Price EGP (#1_amountEGPCustom is stable; label fallback for safety)
         price_inp = panel.locator("[id='1_amountEGPCustom']").first
         if price_inp.count() > 0 and price_inp.is_visible():
-            price_inp.scroll_into_view_if_needed()
-            price_inp.click()
             price_inp.fill(unit_price)
         else:
             price_inp = _fill_panel_field(panel, r"^\s*سعر الوحدة", unit_price, fallback_idx=4)
         price_inp.press("Tab")
-        time.sleep(0.3)
 
         if disc_rate > 0:
             disc_inp = _fill_panel_field(panel, r"^\s*خصم", str(disc_rate), fallback_idx=6)
             disc_inp.press("Tab")
-            time.sleep(0.3)
 
-        # Add taxes: .ms-Panel button.ms-Button--action .last = "+ أضف الضريبة"
         taxable_items = line.get("taxableItems") or []
         for t_idx, tax in enumerate(taxable_items):
             t_type = str(tax.get("taxType") or "T1")
@@ -1166,7 +1826,6 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
                 add_tax_btn = panel.locator("button.ms-Button--action").last
             add_tax_btn.scroll_into_view_if_needed()
             add_tax_btn.click()
-            time.sleep(0.6)
 
             tax_row = panel.locator(".ms-DetailsRow").nth(t_idx)
             tax_row.wait_for(state="visible", timeout=8000)
@@ -1174,31 +1833,26 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
             type_dd = tax_row.locator(".ms-Dropdown").nth(0)
             if not _select_fluent_control(page, type_dd, t_type, code_exact=True):
                 raise RuntimeError(f"تعذر اختيار نوع الضريبة: {t_type}")
-            time.sleep(0.5)
 
-            # Selecting T1 auto-defaults subtype to V009; only open if needed
             sub_dd = tax_row.locator(".ms-Dropdown").nth(1)
             if t_sub.upper() not in sub_dd.inner_text().upper():
                 if not _select_fluent_control(page, sub_dd, t_sub, code_exact=True):
                     raise RuntimeError(f"تعذر اختيار النوع الفرعي للضريبة: {t_sub}")
-                time.sleep(0.3)
 
             rate_inp = tax_row.locator(".ms-TextField input.ms-TextField-field").nth(0)
-            rate_inp.click()
-            rate_inp.fill(t_rate)
-            rate_inp.press("Tab")
-            time.sleep(0.4)
+            if (rate_inp.input_value() or "").strip() != t_rate:
+                rate_inp.fill(t_rate)
+                rate_inp.press("Tab")
 
-        # Commit line item (+ أضف) inside drawer footer
         add_btn = panel.locator(".ms-Panel-footer button.ms-Button--primary").first
-        add_btn.scroll_into_view_if_needed()
         add_btn.click()
         panel.wait_for(state="hidden", timeout=12000)
-        time.sleep(0.8)
+        time.sleep(_sp("settle"))
 
-    _click_wizard_continue(page)
-    page.locator("div.summarySubmission").first.wait_for(state="visible", timeout=20000)
-    time.sleep(0.8)
+    if advance:
+        _click_wizard_continue(page)
+        page.locator("div.summarySubmission").first.wait_for(state="visible", timeout=20000)
+        time.sleep(_sp("settle"))
 
 
 def _clean_text(text: Any) -> str:
@@ -1781,316 +2435,6 @@ def finalize_step(
             pass
     raise TimeoutError("انتهت مهلة انتظار إكمال التوقيع (3 دقائق).")
 
-
-def run_portal_assist(
-    mode: str,
-    max_jobs: int,
-    probe_only: bool,
-    log_fn=log,
-    stop_evt=None,
-    ask_manual_fn=None,
-    review_every: int = 10,
-) -> None:
-    if check_live_agent_running():
-        log_fn("⚠ تحذير: ETA-Signing-Agent.exe شغّال حالياً! أوقفه أو اقفله عشان ما يسحبش الفواتير للـ API ويرجع ISFX305.")
-        if ask_manual_fn is None:
-            input("اضغط Enter بعد إيقاف ETA-Signing-Agent.exe للمتابعة... ")
-        else:
-            log_fn("انتظرنا 5 ثواني — لو شغّال اقفله عشان ما يسحبش المهام قبله.")
-            time.sleep(5)
-
-    store = LocalStore()
-    os.makedirs(PROFILE_DIR, exist_ok=True)
-
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            channel="chrome",
-            headless=False,
-            viewport={"width": 1366, "height": 840},
-            locale="ar-EG",
-        )
-        try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            wait_for_login(page, log_fn=log_fn)
-
-            if probe_only:
-                if "/newdocument" not in (page.url or "").lower():
-                    _safe_goto(page, f"{PORTAL_BASE}/newdocument")
-                    time.sleep(2)
-                _ensure_arabic(page, log_fn=log_fn)
-                dump_debug(page, "probe_newdocument", "ok")
-                log_fn(f"✓ اكتمل اختبار الدخول وفحص عناصر البوابة وحُفظ التشخيص في: {DEBUG_FILE}")
-                if ask_manual_fn is None:
-                    input("اضغط Enter لإغلاق المتصفح... ")
-                else:
-                    while stop_evt is not None and not stop_evt.is_set():
-                        time.sleep(0.5)
-                return
-
-            erp = ErpQueueClient(store)
-            log_fn(f"جاهز لسحب الفواتير من {erp.server_url} (الوضع: {mode})")
-            done = 0
-            draft_batch: list[dict] = []
-            while (max_jobs <= 0 or done < max_jobs) and not (stop_evt is not None and stop_evt.is_set()):
-                job = erp.claim_next_job()
-                if not job:
-                    if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
-                        review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
-                        draft_batch.clear()
-                    log_fn("لا توجد فواتير منتظرة حالياً... انتظار 8 ثواني.")
-                    for _ in range(16):
-                        if stop_evt is not None and stop_evt.is_set():
-                            break
-                        time.sleep(0.5)
-                    continue
-
-                job_id = job["id"]
-                internal_id = job.get("invoiceInternalId", "")
-                issue_mode = job.get("issueMode")
-                doc = job.get("etaPayload") or {}
-                log_fn(f"▶ استلام مهمة {job_id[:8]} للفاتورة {internal_id}")
-                try:
-                    applied_dt = start_new_simple_invoice_v1(
-                        page,
-                        doc=doc,
-                        issue_mode=issue_mode,
-                        log_fn=log_fn,
-                    )
-                    fill_buyer_step(page, doc, log_fn=log_fn)
-                    fill_lines_step(page, doc, log_fn=log_fn)
-                    expected_dt = str(doc.get("dateTimeIssued") or "") if applied_dt is not None else None
-                    eta_status, msg, meta = finalize_step(
-                        page,
-                        mode,
-                        internal_id,
-                        expected_dt_iso=expected_dt,
-                        log_fn=log_fn,
-                    )
-                    erp.report_result(
-                        job_id,
-                        {
-                            "status": "completed",
-                            "invoiceStatus": "submitted",
-                            "etaStatus": eta_status,
-                            "resultPayload": {
-                                "mode": f"PORTAL_{mode.upper()}",
-                                "message": msg,
-                                **meta,
-                            },
-                        },
-                    )
-                    log_fn(f"✓ {internal_id}: {msg}")
-                    if mode == "draft":
-                        draft_batch.append(
-                            {
-                                "job_id": job_id,
-                                "internal_id": internal_id,
-                                "draft_id": meta.get("draftId", ""),
-                                "portal_internal_id": meta.get("portalInternalId", ""),
-                                "issue_mode": issue_mode,
-                                "expected_doc": doc,
-                            }
-                        )
-                        if review_every > 0 and len(draft_batch) >= review_every:
-                            review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
-                            draft_batch.clear()
-                    done += 1
-                except Exception as exc:
-                    err = str(exc)
-                    log_fn(f"✗ توقف عند {internal_id}: {err}")
-                    dump_debug(page, internal_id, err)
-                    log_fn("ℹ يمكنك إكمال الفاتورة يدوياً في Chrome المفتوح الآن.")
-                    if ask_manual_fn is not None:
-                        choice = ask_manual_fn(internal_id, err)
-                    else:
-                        choice = input("اكتب 's' لو كملتها وأرسلتها يدوياً، أو اضغط Enter لتسجيلها كـ failed: ").strip().lower()
-                    if choice == "s":
-                        erp.report_result(
-                            job_id,
-                            {
-                                "status": "completed",
-                                "invoiceStatus": "submitted",
-                                "etaStatus": "PortalManualFinish",
-                                "resultPayload": {"mode": "PORTAL_MANUAL_FINISH"},
-                            },
-                        )
-                        log_fn(f"✓ تم تسجيل {internal_id} كمرسلة يدوياً.")
-                    else:
-                        erp.report_result(
-                            job_id,
-                            {
-                                "status": "failed",
-                                "invoiceStatus": "failed",
-                                "errorMessage": f"Portal Assist: {err}"[:900],
-                            },
-                        )
-                        log_fn(f"✗ تم تسجيل {internal_id} كـ failed.")
-                    done += 1
-
-            # Review any remaining saved drafts when the batch finishes cleanly
-            if mode == "draft" and draft_batch and not (stop_evt is not None and stop_evt.is_set()):
-                review_and_fix_draft_batch(page, draft_batch, log_fn=log_fn, stop_evt=stop_evt)
-                draft_batch.clear()
-            log_fn("تم إيقاف المساعد المؤقت.")
-        finally:
-            ctx.close()
-
-
-def run_gui() -> None:
-    import queue
-    import threading
-    import tkinter as tk
-    from tkinter import messagebox, ttk
-
-    root = tk.Tk()
-    root.title("ETA Portal Assist — حل مؤقت عبر بوابة الضرائب")
-    root.geometry("780x540")
-
-    log_q: "queue.Queue[str]" = queue.Queue()
-    stop_evt = threading.Event()
-    worker_ref: dict[str, Optional[threading.Thread]] = {"t": None}
-
-    def ui_log(msg: str) -> None:
-        log_q.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
-
-    def ask_manual(internal_id: str, err: str) -> str:
-        ev = threading.Event()
-        ans = {"v": "f"}
-
-        def _prompt():
-            ok = messagebox.askyesno(
-                f"توقف عند {internal_id}",
-                f"حدث توقف:\n{err[:300]}\n\n"
-                "هل أكملت الفاتورة وأرسلتها يدوياً في نافذة Chrome؟\n"
-                "• نعم = تسجيلها كمُرسلة\n"
-                "• لا = تسجيلها كـ failed",
-                parent=root,
-            )
-            ans["v"] = "s" if ok else "f"
-            ev.set()
-
-        root.after(0, _prompt)
-        ev.wait()
-        return ans["v"]
-
-    header = ttk.Frame(root)
-    header.pack(fill="x", padx=12, pady=(12, 4))
-    ttk.Label(header, text="ETA Portal Assist — بوابة الضرائب (مؤقت)", font=("Segoe UI", 13, "bold")).pack(side="right")
-    status_var = tk.StringVar(value="متوقف")
-    ttk.Label(header, textvariable=status_var, font=("Segoe UI", 10, "bold")).pack(side="left")
-
-    opts = ttk.LabelFrame(root, text="الإعدادات")
-    opts.pack(fill="x", padx=12, pady=6)
-    mode_var = tk.StringVar(value="draft")
-    ttk.Radiobutton(opts, text="حفظ كمسودات + مراجعة وتصحيح تلقائي بعد كل 10 فواتير (موصى به — وقّع حتى 10 مسودات بـ PIN واحد)", variable=mode_var, value="draft").pack(anchor="e", padx=10, pady=3)
-    ttk.Radiobutton(opts, text="توقيع مباشر فاتورة بفاتورة (أنت تختار الشهادة وتدخل الـ PIN)", variable=mode_var, value="sign").pack(anchor="e", padx=10, pady=3)
-    note = ttk.Label(opts, text="تأكد إن ETA-Signing-Agent.exe متوقف قبل البدء. لا يُحفظ الباسورد أو الـ PIN.", foreground="#555", font=("Segoe UI", 9))
-    note.pack(anchor="e", padx=10, pady=(2, 6))
-
-    btns = ttk.Frame(root)
-    btns.pack(fill="x", padx=12, pady=6)
-
-    def start_job(probe_only: bool = False) -> None:
-        t = worker_ref["t"]
-        if t and t.is_alive():
-            return
-        stop_evt.clear()
-        status_var.set("جاري التشغيل..." if not probe_only else "اختبار الدخول...")
-        start_btn.config(state="disabled")
-        probe_btn.config(state="disabled")
-        stop_btn.config(state="normal")
-        mode = mode_var.get()
-
-        def _target():
-            try:
-                run_portal_assist(mode, 10 if mode == "draft" else 5, probe_only, log_fn=ui_log, stop_evt=stop_evt, ask_manual_fn=ask_manual)
-            except Exception as exc:
-                ui_log(f"✗ خطأ: {exc}")
-            finally:
-                root.after(0, lambda: (
-                    status_var.set("متوقف"),
-                    start_btn.config(state="normal"),
-                    probe_btn.config(state="normal"),
-                    stop_btn.config(state="disabled"),
-                ))
-
-        wt = threading.Thread(target=_target, daemon=True)
-        worker_ref["t"] = wt
-        wt.start()
-
-    def stop_job() -> None:
-        stop_evt.set()
-        ui_log("جاري الإيقاف...")
-
-    start_btn = ttk.Button(btns, text="بدء التشغيل", command=lambda: start_job(False))
-    start_btn.pack(side="right", padx=4)
-    probe_btn = ttk.Button(btns, text="اختبار الدخول وفحص البوابة", command=lambda: start_job(True))
-    probe_btn.pack(side="right", padx=4)
-    stop_btn = ttk.Button(btns, text="إيقاف", command=stop_job, state="disabled")
-    stop_btn.pack(side="right", padx=4)
-
-    log_frame = ttk.LabelFrame(root, text="سجل النشاط")
-    log_frame.pack(fill="both", expand=True, padx=12, pady=(4, 12))
-    txt = tk.Text(log_frame, wrap="word", font=("Segoe UI", 10))
-    txt.pack(fill="both", expand=True, padx=6, pady=6)
-    txt.tag_configure("rtl", justify="right")
-
-    def drain() -> None:
-        while not log_q.empty():
-            line = log_q.get_nowait()
-            txt.insert("end", line + "\n", "rtl")
-            txt.see("end")
-        root.after(200, drain)
-
-    def on_close() -> None:
-        stop_evt.set()
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    ui_log("جاهز! اضغط (اختبار الدخول وفحص البوابة) أول مرة لتسجيل دخولك في Chrome.")
-    drain()
-    root.mainloop()
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Temporary ETA Portal Assist (submissionChannel=3)")
-    parser.add_argument("--mode", choices=["draft", "sign"], default="draft")
-    parser.add_argument("--max-jobs", type=int, default=10)
-    parser.add_argument("--review-every", type=int, default=10, help="Auto-review & fix saved drafts after every N drafts (draft mode)")
-    parser.add_argument("--probe", action="store_true", help="Open portal, login once, dump DOM snapshot")
-    parser.add_argument("--menu", action="store_true", help="Interactive CLI menu")
-    parser.add_argument("--gui", action="store_true", help="Launch clean Arabic GUI (no CMD window)")
-    args = parser.parse_args()
-
-    if args.gui:
-        run_gui()
-        return
-
-    mode = args.mode
-    max_jobs = args.max_jobs
-    probe = args.probe
-
-    if args.menu:
-        print("=" * 60)
-        print("  ETA Portal Assist (حل مؤقت عبر بوابة الضرائب)")
-        print("=" * 60)
-        print("تأكد إن برنامج ETA-Signing-Agent.exe متوقف قبل المتابعة.\n")
-        print("  1 - حفظ كمسودات (موصى به: وقّع حتى 10 مسودات بـ PIN واحد)")
-        print("  2 - توقيع مباشر فاتورة بفاتورة")
-        print("  3 - اختبار تسجيل الدخول وفحص عناصر البوابة (بدون سحب فواتير)\n")
-        choice = input("اكتب 1 أو 2 أو 3 واضغط Enter: ").strip()
-        if choice == "1":
-            mode, max_jobs, probe = "draft", 10, False
-        elif choice == "2":
-            mode, max_jobs, probe = "sign", 5, False
-        elif choice == "3":
-            mode, max_jobs, probe = "draft", 1, True
-        else:
-            print("اختيار غير صحيح.")
-            return
-
-    run_portal_assist(mode, max_jobs, probe, review_every=args.review_every)
 
 
 if __name__ == "__main__":
