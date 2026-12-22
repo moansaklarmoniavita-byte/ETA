@@ -76,6 +76,11 @@ const COMMON_ALIASES: Record<string, { gov?: string; cityContains: string }> = {
   "سموحه": { gov: "الاسكندرية", cityContains: "سيدي جابر" },
   "وسط البلد": { gov: "القاهرة", cityContains: "قصرالنيل" },
   "العتبه": { gov: "القاهرة", cityContains: "الموسكي" },
+  "العجمي": { gov: "الاسكندرية", cityContains: "الدخيله" },
+  "منشيه ناصر": { gov: "القاهرة", cityContains: "منشاه ناصر" },
+  "المنصوره ثان": { gov: "الدقهلية", cityContains: "ثاني لمنصوره" },
+  "ثان المنصوره": { gov: "الدقهلية", cityContains: "ثاني لمنصوره" },
+  "ثاني المنصوره": { gov: "الدقهلية", cityContains: "ثاني لمنصوره" },
   "العاشر": { gov: "الشرقية", cityContains: "اول مدينه العاشر" },
   "العاشر من رمضان": { gov: "الشرقية", cityContains: "اول مدينه العاشر" },
   "شرم الشيخ": { gov: "جنوب  سيناء", cityContains: "اول شرم الشيخ" },
@@ -153,6 +158,31 @@ export function resolveEtaGovernorate(rawGov?: string | null): string | null {
   return partial || null;
 }
 
+function normalizeOrdinalCity(normCity: string): string {
+  // Convert reversed "<name> اول/ثان/ثاني/ثالث" -> "اول/ثاني/ثالث <name>"
+  const rev = normCity.match(/^(.+?)\s+(اول|ثان|ثاني|ثالث|رابع)$/);
+  const s = rev ? `${rev[2]} ${rev[1]}` : normCity;
+  return s.replace(/^ثان\b/, "ثاني").replace(/\bثان\b/g, "ثاني").trim();
+}
+
+function stripParens(raw: string): string {
+  return raw.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function extractParenText(raw: string): string {
+  const m = raw.match(/\(([^)]+)\)/);
+  return m ? m[1].trim() : "";
+}
+
+function normalizeCityKey(s: string): string {
+  return s
+    .replace(/^(قسم|مركز|مدينه)\s+/, "")
+    .replace(/\bثان\b/g, "ثاني")
+    .replace(/\bمدينه\s+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Smartly resolves any user-typed Egyptian governorate/city (e.g. "الجيزة" + "الدقي" OR just "الدقي")
  * into the EXACT verbatim ETA dropdown strings (e.g. governorate: "الجيزه", city: "قسم الدقى").
@@ -207,57 +237,86 @@ export function resolveEtaAddress(rawGov?: string | null, rawCity?: string | nul
     };
   }
 
-  // 3) Check curated common Egyptian aliases (e.g., "الدقي", "6 أكتوبر", "مدينة نصر", "الهرم", "فيصل")
-  const alias = COMMON_ALIASES[normCity];
-  if (alias) {
-    const aliasPool = alias.gov
-      ? ETA_ADDRESS_ENTRIES.filter((e) => e.governorate === alias.gov)
-      : pool;
-    const hit = aliasPool.find((e) => e.normCity.includes(alias.cityContains));
-    if (hit) {
-      const siblings = sortPreferred(
-        aliasPool.filter((e) => e.coreCity === hit.coreCity || e.normCity.includes(normCity))
-      );
+  // 3) Match core/prefix/reversed-ordinal inside the matched governorate BEFORE global aliases
+  //    (fixes "القاهرة / الساحل" -> "قسم الساحل" instead of Matrouh's "الساحل الشمالي"!)
+  const cityCandidates = [
+    normCity,
+    normalizeOrdinalCity(normCity),
+    normalizeArabic(stripParens(cInput)),
+    normalizeOrdinalCity(normalizeArabic(stripParens(cInput))),
+  ].filter((v, idx, arr) => v && arr.indexOf(v) === idx);
+
+  for (const cand of cityCandidates) {
+    const candKey = normalizeCityKey(cand);
+    const coreMatches = sortPreferred(
+      pool.filter((e) => {
+        const eNoPrefix = e.normCity.replace(/^(قسم|مركز|مدينه)\s+/, "").trim();
+        const eKey = normalizeCityKey(e.normCity);
+        return (
+          e.normCity === cand ||
+          eNoPrefix === cand ||
+          e.coreCity === cand ||
+          eKey === candKey
+        );
+      })
+    );
+    if (coreMatches.length > 0) {
       return {
         matched: true,
-        governorate: hit.governorate,
-        city: hit.city,
+        governorate: coreMatches[0].governorate,
+        city: coreMatches[0].city,
         exact: false,
-        reason: "alias",
-        alternatives: siblings.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
+        reason: "smart_prefix",
+        alternatives: coreMatches.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
       };
     }
   }
 
-  // 4) Match core name without "قسم " / "مركز " / "مدينة " (e.g. "الدقى", "دكرنس", "أرمنت", "طنطا")
-  const coreMatches = sortPreferred(
-    pool.filter((e) => {
-      const noQism = e.normCity.replace(/^(قسم|مركز|مدينه)\s+/, "").trim();
-      return noQism === normCity || e.coreCity === normCity;
-    })
-  );
-  if (coreMatches.length > 0) {
-    return {
-      matched: true,
-      governorate: coreMatches[0].governorate,
-      city: coreMatches[0].city,
-      exact: false,
-      reason: "smart_prefix",
-      alternatives: coreMatches.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
-    };
+  // 4) Check curated common Egyptian aliases — respect explicit governorate when given
+  for (const cand of cityCandidates) {
+    const alias = COMMON_ALIASES[cand];
+    if (alias && (!matchedGov || !alias.gov || resolveEtaGovernorate(alias.gov) === matchedGov)) {
+      const aliasPool = alias.gov
+        ? ETA_ADDRESS_ENTRIES.filter((e) => e.governorate === alias.gov)
+        : pool;
+      const hit = aliasPool.find((e) => e.normCity.includes(alias.cityContains));
+      if (hit) {
+        const siblings = sortPreferred(
+          aliasPool.filter((e) => e.coreCity === hit.coreCity || e.normCity.includes(cand))
+        );
+        return {
+          matched: true,
+          governorate: hit.governorate,
+          city: hit.city,
+          exact: false,
+          reason: "alias",
+          alternatives: siblings.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
+        };
+      }
+    }
   }
 
-  // 5) Substring match inside the governorate pool first, then globally
-  const containsMatches = sortPreferred(pool.filter((e) => e.normCity.includes(normCity)));
-  if (containsMatches.length > 0) {
-    return {
-      matched: true,
-      governorate: containsMatches[0].governorate,
-      city: containsMatches[0].city,
-      exact: false,
-      reason: "contains",
-      alternatives: containsMatches.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
-    };
+  // 5) Substring match inside the governorate pool (e.g. "الابراهيمية باب شرق" -> "قسم باب شرقى")
+  const parenRaw = extractParenText(cInput);
+  const tokenChecks = [...cityCandidates];
+  if (parenRaw) tokenChecks.push(normalizeArabic(parenRaw));
+  for (const cand of tokenChecks) {
+    const containsMatches = sortPreferred(
+      pool.filter((e) => {
+        const eNoPrefix = e.normCity.replace(/^(قسم|مركز|مدينه)\s+/, "").trim();
+        return e.normCity.includes(cand) || (eNoPrefix.length >= 4 && cand.includes(eNoPrefix));
+      })
+    );
+    if (containsMatches.length > 0) {
+      return {
+        matched: true,
+        governorate: containsMatches[0].governorate,
+        city: containsMatches[0].city,
+        exact: false,
+        reason: "contains",
+        alternatives: containsMatches.slice(0, 8).map((e) => ({ governorate: e.governorate, city: e.city })),
+      };
+    }
   }
 
   // 6) Fallback: if governorate was wrong/blank, try full Egypt list

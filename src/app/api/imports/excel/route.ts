@@ -25,6 +25,7 @@ interface MappingConfig {
   discountRate?: string;
   taxRate?: string;
   issueDate?: string;
+  issueTime?: string;
   notes?: string;
 }
 
@@ -32,6 +33,13 @@ function pickField(row: Record<string, unknown>, col?: string): string {
   if (!col) return "";
   const val = row[col];
   return val === undefined || val === null ? "" : String(val).trim();
+}
+
+function parseNumber(raw: string, fallback: number): number {
+  const cleaned = raw.replace(/[,\s٬\u00a0]/g, "").replace(/٫/g, ".");
+  if (!cleaned) return fallback;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : fallback;
 }
 
 function parsePercentRate(raw: string, fallback: number): number {
@@ -89,7 +97,7 @@ function extractLinesFromRow(
       if (!code) continue; // Skip empty item slots (e.g. invoice with 1 item when sheet has 2 slots)
       const qtyRaw = findSlotValue(row, slot, [/^(?:الكمية|كمية|quantity|qty)\s*(\d+)$/i]);
       const priceRaw = findSlotValue(row, slot, [/^(?:سعر\s+الوحدة|السعر|سعر|unit[\s_]*price|price)\s*(\d+)$/i]);
-      const desc = findSlotValue(row, slot, [/^(?:وصف\s+الصنف|الوصف|وصف|الصنف|description|desc)\s*(\d+)$/i]);
+      const desc = findSlotValue(row, slot, [/^(?:وصف\s+الصنف|الوصف|وصف|الصنف|صنف|description|desc)\s*(\d+)$/i]);
       const discRaw = findSlotValue(row, slot, [/^(?:الخصم|خصم|discount[\s_]*rate|discount)\s*(\d+)$/i]);
       const taxRaw = findSlotValue(row, slot, [/^(?:نسبة\s+الضريبة|الضريبة|ضريبة|tax[\s_]*rate|vat)\s*(\d+)$/i]);
       const unitRaw = findSlotValue(row, slot, [/^(?:نوع\s+الوحدة|الوحدة|unit[\s_]*type|unit)\s*(\d+)$/i]);
@@ -97,8 +105,8 @@ function extractLinesFromRow(
         itemSuffix: code,
         description: desc,
         unitType: unitRaw ? unitRaw.toUpperCase() : undefined,
-        quantity: Number(qtyRaw || 1),
-        unitPrice: Number(priceRaw || 0),
+        quantity: parseNumber(qtyRaw, 1),
+        unitPrice: parseNumber(priceRaw, 0),
         discountRate: discRaw !== "" ? parsePercentRate(discRaw, 0) : sharedDiscount,
         taxRate: taxRaw !== "" ? parsePercentRate(taxRaw, defaultTaxRate) : sharedTaxRate,
       });
@@ -110,8 +118,8 @@ function extractLinesFromRow(
     {
       itemSuffix: pickField(row, mapping.itemCode),
       description: pickField(row, mapping.description),
-      quantity: Number(pickField(row, mapping.quantity) || 1),
-      unitPrice: Number(pickField(row, mapping.unitPrice) || 0),
+      quantity: parseNumber(pickField(row, mapping.quantity), 1),
+      unitPrice: parseNumber(pickField(row, mapping.unitPrice), 0),
       discountRate: sharedDiscount,
       taxRate: sharedTaxRate,
     },
@@ -171,6 +179,7 @@ export async function POST(req: NextRequest) {
       rows: Array<Record<string, unknown>>;
       action?: "draft" | "queue" | "dry_run";
       randomizeAddress?: boolean;
+      defaultBuyerType?: BuyerType;
     };
 
     if (!Array.isArray(body.rows) || body.rows.length === 0) {
@@ -187,8 +196,18 @@ export async function POST(req: NextRequest) {
       (settings.workflow.autoQueueImports ? "queue" : "draft");
 
     // Group rows by invoiceGroup (if mapped & non-empty) or 1 row = 1 invoice
+    // Skip empty/totals summary rows (e.g. Excel bottom "SUM" row with no buyer and no item codes)
     const groups = new Map<string, Array<Record<string, unknown>>>();
     body.rows.forEach((row, idx) => {
+      const candidateLines = extractLinesFromRow(row, mapping, settings.invoice.defaultTaxRate).filter(
+        (l) => (l.itemSuffix || "").trim() !== ""
+      );
+      const bName = pickField(row, mapping.buyerName);
+      const bNid = pickField(row, mapping.nationalId);
+      const bTax = pickField(row, mapping.taxRegNo);
+      if (candidateLines.length === 0 && !bName && !bNid && !bTax) {
+        return;
+      }
       const grp = pickField(row, mapping.invoiceGroup);
       const key = grp || `__ROW_${idx + 1}`;
       if (!groups.has(key)) groups.set(key, []);
@@ -217,17 +236,20 @@ export async function POST(req: NextRequest) {
       const head = groupRows[0];
       const rawBuyerType = pickField(head, mapping.buyerType).toUpperCase();
       const buyerType: BuyerType =
-        rawBuyerType === "B" || rawBuyerType === "أعمال"
+        rawBuyerType === "B" || rawBuyerType === "أعمال" || rawBuyerType === "اعمال"
           ? "B"
-          : rawBuyerType === "F" || rawBuyerType === "أجنبي"
+          : rawBuyerType === "F" || rawBuyerType === "أجنبي" || rawBuyerType === "اجنبي"
             ? "F"
-            : "P";
+            : rawBuyerType === "P" || rawBuyerType === "شخص"
+              ? "P"
+              : body.defaultBuyerType || settings.buyer.defaultBuyerType || "P";
       const buyerName = pickField(head, mapping.buyerName) || settings.buyer.defaultBuyerNameFallback;
       const nationalId = pickField(head, mapping.nationalId) || null;
       const taxRegNo = pickField(head, mapping.taxRegNo) || null;
       const rowGov = pickField(head, mapping.governorate) || null;
       const rowCity = pickField(head, mapping.city) || null;
       const issueDate = pickField(head, mapping.issueDate) || null;
+      const issueTime = pickField(head, mapping.issueTime) || null;
       const notes = pickField(head, mapping.notes) || null;
       const hasRowAddress = Boolean(rowGov || rowCity);
 
@@ -244,6 +266,7 @@ export async function POST(req: NextRequest) {
           buyerGovernorate: rowGov,
           buyerCity: rowCity,
           issueDate,
+          issueTime,
           notes,
           batchId,
           randomizeAddress: hasRowAddress ? false : (body.randomizeAddress ?? settings.buyer.randomizeAddress),

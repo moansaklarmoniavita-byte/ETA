@@ -19,24 +19,26 @@ interface Mapping {
   discountRate: string;
   taxRate: string;
   issueDate: string;
+  issueTime: string;
   notes: string;
 }
 
 const MAPPING_FIELDS: Array<{ key: keyof Mapping; label: string; aliases: string[] }> = [
-  { key: "invoiceGroup", label: "مجموعة الفاتورة (لتجميع عدة بنود)", aliases: ["invoice_group", "group", "invoice", "فاتورة", "رقم الفاتورة"] },
-  { key: "buyerType", label: "نوع المشتري (P/B/F)", aliases: ["buyer_type", "type", "النوع"] },
-  { key: "buyerName", label: "اسم المشتري", aliases: ["buyer_name", "name", "customer", "اسم", "العميل"] },
+  { key: "invoiceGroup", label: "مجموعة الفاتورة (للصفوف الرأسية فقط)", aliases: ["invoice_group", "group", "invoice", "فاتورة", "رقم الفاتورة"] },
+  { key: "buyerType", label: "نوع المشتري (P/B/F)", aliases: ["buyer_type", "type", "نوع المشتري", "النوع"] },
+  { key: "buyerName", label: "اسم المشتري / الشخص", aliases: ["buyer_name", "name", "customer", "اسم الشخص", "اسم المشتري", "اسم", "العميل"] },
   { key: "nationalId", label: "الرقم القومي", aliases: ["national_id", "nid", "الرقم القومي"] },
   { key: "taxRegNo", label: "رقم التسجيل الضريبي (للأعمال)", aliases: ["tax_reg_no", "tax_id", "رقم التسجيل"] },
   { key: "governorate", label: "المحافظة (مطابقة ذكية مع ETA)", aliases: ["governorate", "governate", "gov", "المحافظة", "محافظة"] },
   { key: "city", label: "المدينة / القسم / المركز (مطابقة ذكية)", aliases: ["city", "region", "district", "المدينة", "القسم", "المركز"] },
-  { key: "itemCode", label: "كود الصنف (مثلاً DK21) *", aliases: ["item_code", "code", "sku", "كود", "الكود"] },
-  { key: "description", label: "وصف الصنف", aliases: ["description", "desc", "item_name", "الوصف", "الصنف"] },
-  { key: "quantity", label: "الكمية *", aliases: ["quantity", "qty", "الكمية"] },
-  { key: "unitPrice", label: "سعر الوحدة *", aliases: ["unit_price", "price", "السعر"] },
-  { key: "discountRate", label: "الخصم %", aliases: ["discount_rate", "discount", "الخصم"] },
-  { key: "taxRate", label: "نسبة الضريبة %", aliases: ["tax_rate", "vat", "الضريبة"] },
-  { key: "issueDate", label: "تاريخ الإصدار (اختياري)", aliases: ["issue_date", "date", "التاريخ"] },
+  { key: "itemCode", label: "كود الصنف (مثلاً DK21) *", aliases: ["item_code", "code", "sku", "كود المنتج", "كود", "الكود"] },
+  { key: "description", label: "وصف الصنف", aliases: ["description", "desc", "item_name", "وصف الصنف", "الوصف", "الصنف", "صنف"] },
+  { key: "quantity", label: "الكمية *", aliases: ["quantity", "qty", "الكمية", "كمية"] },
+  { key: "unitPrice", label: "سعر الوحدة *", aliases: ["unit_price", "price", "السعر", "سعر"] },
+  { key: "discountRate", label: "الخصم %", aliases: ["discount_rate", "discount", "الخصم", "خصم"] },
+  { key: "taxRate", label: "نسبة الضريبة %", aliases: ["tax_rate", "vat", "الضريبة", "ضريبة"] },
+  { key: "issueDate", label: "تاريخ الإصدار (اختياري)", aliases: ["issue_date", "date", "التاريخ", "تاريخ"] },
+  { key: "issueTime", label: "وقت الإصدار (اختياري — بتوقيت القاهرة)", aliases: ["issue_time", "time", "الوقت", "وقت"] },
   { key: "notes", label: "ملاحظات", aliases: ["notes", "note", "ملاحظات"] },
 ];
 
@@ -55,6 +57,7 @@ const EMPTY_MAPPING: Mapping = {
   discountRate: "",
   taxRate: "",
   issueDate: "",
+  issueTime: "",
   notes: "",
 };
 
@@ -109,6 +112,7 @@ export default function ImportsPage() {
   const [sourceType, setSourceType] = useState<"excel" | "google_sheet">("excel");
   const [mapping, setMapping] = useState<Mapping>(EMPTY_MAPPING);
   const [commitAction, setCommitAction] = useState<"draft" | "dry_run" | "queue">("draft");
+  const [defaultBuyerType, setDefaultBuyerType] = useState<"P" | "B" | "F">("P");
   const [randomizeAddress, setRandomizeAddress] = useState(true);
 
   const [sheetName, setSheetName] = useState("");
@@ -155,7 +159,9 @@ export default function ImportsPage() {
       setFileName(d.fileName);
       setHeaders(d.headers);
       setRows(d.rows);
-      setMapping(autoMap(d.headers));
+      const mapped = autoMap(d.headers);
+      setMapping(mapped);
+      if (mapped.governorate || mapped.city) setRandomizeAddress(false);
     } catch {
       setError("خطأ أثناء رفع الملف.");
     } finally {
@@ -188,7 +194,9 @@ export default function ImportsPage() {
       setFileName(sheetName.trim() || `Google Sheet ${d.sheetId.slice(0, 8)}`);
       setHeaders(d.headers);
       setRows(d.rows);
-      setMapping(autoMap(d.headers));
+      const mapped = autoMap(d.headers);
+      setMapping(mapped);
+      if (mapped.governorate || mapped.city) setRandomizeAddress(false);
       if (saveIt) await loadMeta();
     } catch {
       setError("خطأ في الاتصال.");
@@ -199,7 +207,8 @@ export default function ImportsPage() {
 
   async function commitBatch() {
     if (!rows.length) return;
-    if (!mapping.itemCode || !mapping.unitPrice) {
+    const hasMulti = detectMultiItemSlots(headers).length >= 2;
+    if (!hasMulti && (!mapping.itemCode || !mapping.unitPrice)) {
       setError("يرجى ربط عمود كود الصنف وعمود السعر على الأقل.");
       return;
     }
@@ -217,6 +226,7 @@ export default function ImportsPage() {
           rows,
           action: commitAction,
           randomizeAddress,
+          defaultBuyerType,
         }),
       });
       const d = await res.json();
@@ -364,6 +374,11 @@ export default function ImportsPage() {
                 <input type="checkbox" checked={randomizeAddress} onChange={(e) => setRandomizeAddress(e.target.checked)} />
                 عناوين مصرية عشوائية
               </label>
+              <select value={defaultBuyerType} onChange={(e) => setDefaultBuyerType(e.target.value as "P" | "B" | "F")} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold" title="نوع المشتري الافتراضي لو الشيت مفيهوش عمود نوع المشتري">
+                <option value="P">شخص (Person - P)</option>
+                <option value="B">أعمال (Business - B)</option>
+                <option value="F">أجنبي (Foreign - F)</option>
+              </select>
               <select value={commitAction} onChange={(e) => setCommitAction(e.target.value as "draft" | "dry_run" | "queue")} className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold">
                 <option value="draft">حفظ كفواتير جاهزة</option>
                 <option value="dry_run">حفظ وإرسال لاختبار Dry-Run</option>

@@ -23,6 +23,7 @@ const lineSchema = z.object({
 const createInvoiceSchema = z.object({
   internalId: z.string().trim().max(80).nullable().optional(),
   issueDate: z.string().nullable().optional(),
+  issueTime: z.string().trim().max(30).nullable().optional(),
   issueMode: z.enum(["auto", "manual"]).optional(),
   buyerType: z.enum(["P", "B", "F"]).optional(),
   buyerName: z.string().trim().max(200).optional(),

@@ -8,6 +8,7 @@ import type { BuyerType, InvoiceLineInput, InvoiceStatus, SessionUser } from "./
 export interface CreateInvoiceParams {
   internalId?: string | null;
   issueDate?: string | null;
+  issueTime?: string | null;
   issueMode?: "auto" | "manual";
   buyerType?: BuyerType;
   buyerName?: string;
@@ -27,6 +28,83 @@ export interface CreateInvoiceParams {
   lines: InvoiceLineInput[];
   action?: "draft" | "queue" | "dry_run";
   user: SessionUser;
+}
+
+function getCairoOffsetIso(datePart: string): string {
+  // Determine Africa/Cairo UTC offset (+02:00 winter, +03:00 DST) for that calendar date
+  try {
+    const probe = new Date(`${datePart}T12:00:00Z`);
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Africa/Cairo",
+      timeZoneName: "shortOffset",
+    }).formatToParts(probe);
+    const tz = parts.find((p) => p.type === "timeZoneName")?.value || "GMT+2";
+    const m = tz.match(/GMT([+-])(\d+)(?::(\d+))?/);
+    if (m) {
+      const sign = m[1];
+      const hh = String(m[2]).padStart(2, "0");
+      const mm = String(m[3] || "0").padStart(2, "0");
+      return `${sign}${hh}:${mm}`;
+    }
+  } catch {
+    // Fallback to Egypt standard time
+  }
+  return "+02:00";
+}
+
+function resolveIssueDateIso(issueDate?: string | null, issueTime?: string | null): string {
+  const rawD = (issueDate || "").trim();
+  const rawT = (issueTime || "").trim();
+  if (!rawD) {
+    return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+
+  // Already includes full ISO time/zone
+  if (rawD.includes("T") && !rawT) {
+    const parsed = new Date(rawD);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString().replace(/\.\d{3}Z$/, "Z");
+    }
+  }
+
+  // Normalize YYYY-MM-DD or DD/MM/YYYY or M/D/YY (SheetJS raw:false often outputs M/D/YY!)
+  let datePart = rawD.split(/[T ]/)[0];
+  const dmy = datePart.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (dmy) {
+    let [, p1, p2, yr] = dmy;
+    if (yr.length === 2) yr = `20${yr}`;
+    const a = Number(p1);
+    const b = Number(p2);
+    const [month, day] = a > 12 ? [b, a] : [a, b];
+    datePart = `${yr}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  }
+
+  // Normalize time (HH:MM, HH:MM:SS, or 10:06 AM/PM)
+  let timePart = "00:00:00";
+  const timeSrc = rawT || (rawD.includes(" ") ? rawD.split(" ").slice(1).join(" ") : "");
+  if (timeSrc) {
+    const tm = timeSrc.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+    if (tm) {
+      let hh = Number(tm[1]);
+      const mm = Number(tm[2]);
+      const ss = Number(tm[3] || "0");
+      const ap = (tm[4] || "").toUpperCase();
+      if (ap === "PM" && hh < 12) hh += 12;
+      if (ap === "AM" && hh === 12) hh = 0;
+      timePart = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+    }
+  } else {
+    const direct = new Date(rawD);
+    if (!Number.isNaN(direct.getTime())) {
+      return direct.toISOString().replace(/\.\d{3}Z$/, "Z");
+    }
+  }
+
+  const combined = new Date(`${datePart}T${timePart}${getCairoOffsetIso(datePart)}`);
+  if (!Number.isNaN(combined.getTime())) {
+    return combined.toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 export async function createInvoiceRecord(params: CreateInvoiceParams) {
@@ -145,9 +223,7 @@ export async function createInvoiceRecord(params: CreateInvoiceParams) {
     };
   }
 
-  const issueDateIso = params.issueDate
-    ? new Date(params.issueDate).toISOString().replace(/\.\d{3}Z$/, "Z")
-    : new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const issueDateIso = resolveIssueDateIso(params.issueDate, params.issueTime);
 
   const activityCode = (params.activityCode || settings.company.defaultActivityCode || "4520").trim();
   const branchId = (params.branchId || settings.company.defaultBranchId || "0").trim();
