@@ -3,7 +3,7 @@ import type { ErpSettings } from "./types";
 
 export const DEFAULT_SETTINGS: ErpSettings = {
   company: {
-    nameAr: "عبد السلام محمد محمود محمد مدين لاستيراد",
+    nameAr: "عبد السلام محمد محمود محمد    مدين لاستيراد",
     nameEn: "Abdelsalam Mohamed Mahmoud Mohamed Import",
     taxRegistrationNumber: "500729743",
     defaultBranchId: "0",
@@ -11,7 +11,7 @@ export const DEFAULT_SETTINGS: ErpSettings = {
     country: "EG",
     governate: "الدقهلية",
     regionCity: "مركز المنصورة",
-    street: "كفر طناح - مركز المنصورة",
+    street: "  كفر طناح - مركز المنصورة ",
     buildingNumber: "0",
     floor: "",
     room: "",

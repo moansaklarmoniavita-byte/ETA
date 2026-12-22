@@ -229,6 +229,8 @@ export function buildEtaPayloadV1(params: {
         postalCode: settings.company.postalCode || "",
         floor: settings.company.floor || "",
         room: settings.company.room || "",
+        landmark: "",
+        additionalInformation: "",
       },
       type: "B",
       id: settings.company.taxRegistrationNumber,
