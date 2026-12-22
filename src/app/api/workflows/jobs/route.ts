@@ -15,7 +15,7 @@ export async function GET() {
        FROM workflow_jobs j
        JOIN invoices i ON i.id = j.invoice_id
        LEFT JOIN agent_devices a ON a.id = j.agent_id
-       ORDER BY j.created_at DESC LIMIT 100`
+       ORDER BY j.created_at DESC LIMIT 1000`
     );
     return NextResponse.json({ ok: true, jobs: res.rows });
   } catch (err) {

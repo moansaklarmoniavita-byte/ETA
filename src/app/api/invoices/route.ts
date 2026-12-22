@@ -49,7 +49,11 @@ export async function GET(req: NextRequest) {
     await ensureSchema();
     const status = req.nextUrl.searchParams.get("status")?.trim() || "";
     const q = req.nextUrl.searchParams.get("q")?.trim() || "";
-    const limit = Math.min(200, Math.max(1, Number(req.nextUrl.searchParams.get("limit") || 50)));
+    const rawLimit = (req.nextUrl.searchParams.get("limit") || "all").trim().toLowerCase();
+    const showAll = rawLimit === "all";
+    const limit = showAll ? 5000 : Math.min(5000, Math.max(1, Number(rawLimit) || 50));
+    const page = showAll ? 1 : Math.max(1, Number(req.nextUrl.searchParams.get("page") || 1));
+    const offset = (page - 1) * limit;
 
     const conds: string[] = [];
     const params: unknown[] = [];
@@ -64,8 +68,14 @@ export async function GET(req: NextRequest) {
       );
     }
     const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-    params.push(limit);
 
+    const countRes = await query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total FROM invoices i ${where}`,
+      params
+    );
+    const total = countRes.rows[0]?.total ?? 0;
+
+    const dataParams = [...params, limit, offset];
     const res = await query(
       `SELECT i.id, i.internal_id, i.document_version, i.invoice_subtype, i.issue_date,
               i.buyer_type, i.buyer_name, i.buyer_national_id, i.buyer_tax_reg_no,
@@ -75,11 +85,19 @@ export async function GET(req: NextRequest) {
               (SELECT COUNT(*)::int FROM invoice_lines l WHERE l.invoice_id = i.id) AS line_count
        FROM invoices i
        ${where}
-       ORDER BY i.created_at DESC
-       LIMIT $${params.length}`,
-      params
+       ORDER BY i.created_at DESC, i.internal_id DESC
+       LIMIT $${dataParams.length - 1}
+       OFFSET $${dataParams.length}`,
+      dataParams
     );
-    return NextResponse.json({ ok: true, invoices: res.rows });
+    return NextResponse.json({
+      ok: true,
+      invoices: res.rows,
+      total,
+      page,
+      limit: showAll ? "all" : limit,
+      totalPages: showAll ? 1 : Math.max(1, Math.ceil(total / limit)),
+    });
   } catch (err) {
     if ((err as Error).message === "UNAUTHORIZED") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     console.error("GET /api/invoices error:", err);

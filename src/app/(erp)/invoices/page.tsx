@@ -28,6 +28,10 @@ interface InvoiceRow {
 
 export default function InvoicesPage() {
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const [pageSize, setPageSize] = useState<"all" | "50" | "100" | "200">("all");
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("all");
   const [loading, setLoading] = useState(true);
@@ -43,13 +47,19 @@ export default function InvoicesPage() {
       const sp = new URLSearchParams();
       if (status !== "all") sp.set("status", status);
       if (q.trim()) sp.set("q", q.trim());
+      sp.set("limit", pageSize);
+      if (pageSize !== "all") sp.set("page", String(page));
       const res = await fetch(`/api/invoices?${sp.toString()}`);
       const d = await res.json();
-      if (d.ok) setInvoices(d.invoices);
+      if (d.ok) {
+        setInvoices(d.invoices);
+        setTotal(typeof d.total === "number" ? d.total : d.invoices.length);
+        setTotalPages(typeof d.totalPages === "number" ? d.totalPages : 1);
+      }
     } finally {
       setLoading(false);
     }
-  }, [q, status]);
+  }, [q, status, pageSize, page]);
 
   useEffect(() => {
     load();
@@ -150,14 +160,20 @@ export default function InvoicesPage() {
           <Search className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3" />
           <input
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
             placeholder="بحث بالرقم الداخلي، اسم المشتري، الرقم القومي، أو UUID..."
             className="w-full ps-9 pe-3 py-2 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
           />
         </div>
         <select
           value={status}
-          onChange={(e) => setStatus(e.target.value)}
+          onChange={(e) => {
+            setStatus(e.target.value);
+            setPage(1);
+          }}
           className="px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
         >
           <option value="all">كل الحالات</option>
@@ -171,10 +187,50 @@ export default function InvoicesPage() {
           <option value="invalid">مرفوضة</option>
           <option value="cancelled">ملغاة</option>
         </select>
+        <select
+          value={pageSize}
+          onChange={(e) => {
+            setPageSize(e.target.value as "all" | "50" | "100" | "200");
+            setPage(1);
+          }}
+          className="px-3 py-2 rounded-xl border border-slate-200 text-sm bg-white"
+          title="عدد الفواتير المعروضة"
+        >
+          <option value="all">عرض الكل</option>
+          <option value="50">50 لكل صفحة</option>
+          <option value="100">100 لكل صفحة</option>
+          <option value="200">200 لكل صفحة</option>
+        </select>
         <button onClick={load} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold hover:bg-slate-50">
           <RefreshCw className="w-3.5 h-3.5" />
           تحديث
         </button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 px-1">
+        <span>
+          {loading
+            ? "جاري التحميل..."
+            : `عرض ${invoices.length} من أصل ${total} فاتورة${pageSize !== "all" ? ` • صفحة ${page} من ${totalPages}` : ""}`}
+        </span>
+        {pageSize !== "all" && totalPages > 1 && (
+          <div className="flex items-center gap-2">
+            <button
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold disabled:opacity-40 hover:bg-slate-50"
+            >
+              السابق
+            </button>
+            <button
+              disabled={page >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold disabled:opacity-40 hover:bg-slate-50"
+            >
+              التالي
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="card overflow-hidden">

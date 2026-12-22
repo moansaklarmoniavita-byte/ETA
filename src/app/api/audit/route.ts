@@ -8,7 +8,7 @@ export async function GET() {
     await ensureSchema();
     const res = await query(
       `SELECT id, actor_type, actor_label, action, entity_type, entity_id, details, created_at
-       FROM audit_logs ORDER BY created_at DESC LIMIT 120`
+       FROM audit_logs ORDER BY created_at DESC LIMIT 1000`
     );
     return NextResponse.json({ ok: true, logs: res.rows });
   } catch (err) {
