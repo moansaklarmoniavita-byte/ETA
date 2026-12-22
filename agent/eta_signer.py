@@ -138,7 +138,8 @@ def _build_cades_bes_cms(parsed_cert: Any, cert_der: bytes, canonical_bytes: byt
             ),
             "digest_algorithm": {"algorithm": "sha256"},
             "signed_attrs": signed_attrs,
-            "signature_algorithm": {"algorithm": "rsassa_pkcs1v15"},
+            # Match ITIDA/ETA portal signatureAlgorithm OID: sha256WithRSAEncryption (1.2.840.113549.1.1.11)
+            "signature_algorithm": {"algorithm": "sha256_rsa"},
             "signature": core.OctetString(raw_sig),
         }
     )
