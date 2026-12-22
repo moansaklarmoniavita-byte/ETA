@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS: ErpSettings = {
     defaultUnitType: "EA",
     defaultCodeType: "EGS",
     egsPrefix: "EG-500729743-",
-    internalIdMode: "prefix_seq",
+    internalIdMode: "auto",
     internalIdPrefix: "ETA-",
     nextSequenceNumber: 1001,
     issueDateMode: "auto",

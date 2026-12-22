@@ -307,6 +307,88 @@ def _open_fluent_control(control) -> None:
     control.click()
 
 
+def _select_unit_type(page: Page, unit_combo, unit_type: str) -> bool:
+    """Select a unit code (e.g. EA) from ETA's virtualized Fluent UI ComboBox.
+
+    ETA's unit list is NOT filtered by typing (typing 'EA' triggers inline RTL
+    autocomplete like 'aEEA' and previously substring-matched 'ANN Years ( yr )').
+    Instead, open the caret, scroll the virtualized listbox until an option
+    strictly starting with the code token (e.g. 'EA each (ST) ( ST )') appears,
+    and click it.
+    """
+    code = unit_type.strip().upper()
+    prefix_pat = re.compile(rf"^{re.escape(code)}(?:\s|\(|$)")
+
+    inp = unit_combo.locator("input.ms-ComboBox-Input").first
+    cur_val = (inp.input_value() if inp.count() > 0 else "") or ""
+    if prefix_pat.search(cur_val.strip().upper()):
+        return True
+
+    _open_fluent_control(unit_combo)
+    time.sleep(0.45)
+
+    def _try_click_exact() -> bool:
+        opts = page.locator(".ms-Callout button.ms-ComboBox-option, .ms-Layer--fixed [role='option']")
+        cnt = opts.count()
+        for i in range(cnt):
+            el = opts.nth(i)
+            try:
+                txt = (el.inner_text() or "").strip().upper()
+                if prefix_pat.search(txt):
+                    el.scroll_into_view_if_needed()
+                    el.click()
+                    time.sleep(0.35)
+                    return True
+            except Exception:
+                continue
+        return False
+
+    if _try_click_exact():
+        return True
+
+    # Find the actual scrollable ancestor of the open option buttons and walk downward
+    first_opt = page.locator(".ms-Callout button.ms-ComboBox-option, .ms-Layer--fixed [role='option']").first
+    if first_opt.count() > 0:
+        try:
+            first_opt.evaluate(
+                """el => {
+                    let p = el.parentElement;
+                    while (p && p !== document.body) {
+                        if (p.scrollHeight > p.clientHeight + 10) { p.scrollTop = 0; break; }
+                        p = p.parentElement;
+                    }
+                }"""
+            )
+        except Exception:
+            pass
+        time.sleep(0.25)
+        for _ in range(45):
+            if _try_click_exact():
+                return True
+            try:
+                moved = first_opt.evaluate(
+                    """el => {
+                        let p = el.parentElement;
+                        while (p && p !== document.body) {
+                            if (p.scrollHeight > p.clientHeight + 10) {
+                                const before = p.scrollTop;
+                                p.scrollTop = before + 320;
+                                return p.scrollTop !== before;
+                            }
+                            p = p.parentElement;
+                        }
+                        return false;
+                    }"""
+                )
+            except Exception:
+                moved = False
+            time.sleep(0.2)
+            if not moved:
+                break
+
+    return _try_click_exact()
+
+
 def _select_fluent_control(page: Page, control, option_text: str, timeout: int = 7000, code_exact: bool = False) -> bool:
     control.wait_for(state="visible", timeout=10000)
     _open_fluent_control(control)
@@ -572,17 +654,28 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
                 raise RuntimeError(f"لم يُعثر على الصنف في البوابة بعد البحث بـ {search_query}")
         time.sleep(0.8)
 
-        # Fill panel numeric inputs by exact <label> (immune to hidden/reordered fields)
-        _fill_panel_field(panel, r"^\s*الكمية", qty, fallback_idx=2)
+        # Quantity (#1_quantity_fields is stable; label fallback for safety)
+        qty_inp = panel.locator("[id='1_quantity_fields']").first
+        if qty_inp.count() > 0 and qty_inp.is_visible():
+            qty_inp.scroll_into_view_if_needed()
+            qty_inp.click()
+            qty_inp.fill(qty)
+        else:
+            _fill_panel_field(panel, r"^\s*الكمية", qty, fallback_idx=2)
 
-        # Unit Type ComboBox (index 1 inside .ms-Panel) — code_exact=True so 'EA' never matches 'ANN (Year)'!
+        # Unit Type ComboBox (index 1 inside .ms-Panel) — scroll virtualized list for exact code prefix
         unit_combo = panel.locator(".ms-ComboBox").nth(1)
-        cur_unit = (unit_combo.locator("input.ms-ComboBox-Input").first.input_value() or "").upper()
-        if not re.search(rf"(?:^|[\s(\-/]){re.escape(unit_type)}(?:$|[\s)\-/])", cur_unit):
-            if not _select_fluent_control(page, unit_combo, unit_type, code_exact=True):
-                raise RuntimeError(f"تعذر اختيار نوع الوحدة: {unit_type}")
+        if not _select_unit_type(page, unit_combo, unit_type):
+            raise RuntimeError(f"تعذر اختيار نوع الوحدة: {unit_type}")
 
-        price_inp = _fill_panel_field(panel, r"^\s*سعر الوحدة", unit_price, fallback_idx=4)
+        # Unit Price EGP (#1_amountEGPCustom is stable; label fallback for safety)
+        price_inp = panel.locator("[id='1_amountEGPCustom']").first
+        if price_inp.count() > 0 and price_inp.is_visible():
+            price_inp.scroll_into_view_if_needed()
+            price_inp.click()
+            price_inp.fill(unit_price)
+        else:
+            price_inp = _fill_panel_field(panel, r"^\s*سعر الوحدة", unit_price, fallback_idx=4)
         price_inp.press("Tab")
         time.sleep(0.3)
 
