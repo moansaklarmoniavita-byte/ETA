@@ -307,9 +307,9 @@ def _select_fluent_control(page: Page, control, option_text: str, timeout: int =
 
 
 def _click_wizard_continue(page: Page) -> None:
-    btn = page.locator("div.navigation > button.ms-Button--primary:not(.previousBtn-documentSubmission)").first
+    btn = page.locator("div.navigation button.ms-Button--primary:not(.previousBtn-documentSubmission)").filter(has_text="استمر").first
     if btn.count() == 0:
-        btn = page.locator("div.navigation button.ms-Button--primary:not(.previousBtn-documentSubmission)").first
+        btn = page.locator("button.ms-Button--primary:not(.previousBtn-documentSubmission):not(.is-disabled)").filter(has_text="استمر").first
     btn.wait_for(state="visible", timeout=15000)
     btn.scroll_into_view_if_needed()
     btn.click()
@@ -365,8 +365,8 @@ def start_new_simple_invoice_v1(page: Page, log_fn=log) -> None:
             raise RuntimeError("تعذر اختيار النوع الفرعي (فاتورة بسيطة)")
 
     time.sleep(0.4)
-    # Click enabled Start button inside .newDocumentPart (ignore disabled .templatePart Start button)
-    start_btn = page.locator(".newDocumentPart button.ms-Button--primary:not(.is-disabled)").first
+    # Click enabled Start button ("ابدأ") — ignore the disabled template Start button (.is-disabled)
+    start_btn = page.locator("button.ms-Button--primary:not(.is-disabled)").filter(has_text="ابدأ").first
     start_btn.wait_for(state="visible", timeout=10000)
     start_btn.click()
 
@@ -493,7 +493,7 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
         # Click top command bar "+ اضافة تفاصيل" button
         add_detail_btn = items_section.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
         if add_detail_btn.count() == 0:
-            add_detail_btn = items_section.get_by_text("اضافة تفاصيل", exact=False).first
+            add_detail_btn = page.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
         add_detail_btn.scroll_into_view_if_needed()
         add_detail_btn.click()
 
