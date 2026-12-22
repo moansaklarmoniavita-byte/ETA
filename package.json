@@ -1,0 +1,32 @@
+{
+  "name": "eta-erp-system",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloud ERP System for Egyptian Tax Authority (ETA) e-Invoicing with Excel/Google Sheets Import, Custom Workflows, Neon PostgreSQL, and Local PKCS#11 Signing Agent Bridge.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "db:init": "node scripts/init-db.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "next": "^15.3.5",
+    "pg": "^8.13.3",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "xlsx": "^0.18.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.0",
+    "@types/node": "^22.13.0",
+    "@types/pg": "^8.11.11",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.7.3"
+  }
+}
