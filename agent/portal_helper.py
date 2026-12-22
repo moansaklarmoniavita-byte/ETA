@@ -623,17 +623,47 @@ def _select_eta_issue_date(page: Page, date_combo, target_date: date, log_fn=log
         log_fn(f"  ✓ تاريخ الإصدار مطابق بالفعل: {cur_text}")
         return cur_text
 
-    date_combo.scroll_into_view_if_needed()
-    date_combo.click()
-    time.sleep(0.45)
+    # The Calendar icon (<i data-icon-name="Calendar">) sits over the combobox and
+    # intercepts normal Playwright clicks in RTL, so try multiple clean open strategies
+    # and wait until the Fluent UI callout actually becomes visible.
+    def _find_open_callout():
+        callout_id = (date_combo.get_attribute("aria-owns") or "").strip()
+        if callout_id:
+            loc = page.locator(f"[id='{callout_id}']").first
+            if loc.count() > 0 and loc.is_visible():
+                return loc
+        loc = page.locator(".ms-Layer .ms-Callout-main, .ms-Callout-main").last
+        if loc.count() > 0 and loc.is_visible():
+            return loc
+        return None
 
-    # Fluent UI attaches the open callout ID via aria-owns on the combobox
-    callout_id = (date_combo.get_attribute("aria-owns") or "").strip()
-    if callout_id:
-        cal = page.locator(f"[id='{callout_id}']").first
-    else:
-        cal = page.locator(".ms-Layer .ms-Callout-main").last
-    cal.wait_for(state="visible", timeout=6000)
+    date_combo.scroll_into_view_if_needed()
+    cal = None
+    open_attempts = [
+        lambda: date_combo.click(
+            position={"x": max(6, (date_combo.bounding_box() or {}).get("width", 120) - 12),
+                      "y": max(6, (date_combo.bounding_box() or {}).get("height", 24) / 2)},
+            timeout=5000,
+        ),
+        lambda: date_combo.evaluate("el => el.click()"),
+        lambda: date_combo.click(force=True, timeout=5000),
+        lambda: date_combo.press("Enter", timeout=5000),
+    ]
+    for attempt in open_attempts:
+        try:
+            attempt()
+        except Exception:
+            pass
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            cal = _find_open_callout()
+            if cal is not None:
+                break
+            time.sleep(0.15)
+        if cal is not None:
+            break
+    if cal is None:
+        raise RuntimeError("تعذر فتح تقويم «تاريخ الإصدار» بعد النقر على الحقل.")
 
     def _read_header() -> tuple[int, int]:
         for sel in ("[class*='monthAndYear']", "[class*='currentMonth']", "[class*='header']"):
@@ -781,7 +811,7 @@ def _select_eta_issue_time(page: Page, row, target_dt: datetime, log_fn=log) -> 
     for trig in (time_inp, row.locator(".basicInfoTimePicker .ant-picker").first):
         try:
             trig.scroll_into_view_if_needed()
-            trig.click()
+            trig.click(force=True, timeout=5000)
             dropdown.wait_for(state="visible", timeout=4000)
             opened = True
             break
