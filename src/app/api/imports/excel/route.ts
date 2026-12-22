@@ -32,6 +32,19 @@ function pickField(row: Record<string, unknown>, col?: string): string {
   return val === undefined || val === null ? "" : String(val).trim();
 }
 
+function parsePercentRate(raw: string, fallback: number): number {
+  const s = raw.trim();
+  if (!s) return fallback;
+  const hasPercent = s.endsWith("%");
+  const num = Number((hasPercent ? s.slice(0, -1) : s).trim());
+  if (!Number.isFinite(num) || num < 0) return fallback;
+  // SheetJS parses Excel/Sheets percentage cells like "14%" as numeric 0.14
+  if (!hasPercent && num > 0 && num < 1) {
+    return Math.round(num * 100 * 100000) / 100000;
+  }
+  return num;
+}
+
 export async function POST(req: NextRequest) {
   try {
     const user = await requireRole(["admin", "operator"]);
@@ -147,8 +160,8 @@ export async function POST(req: NextRequest) {
         description: pickField(r, mapping.description),
         quantity: Number(pickField(r, mapping.quantity) || 1),
         unitPrice: Number(pickField(r, mapping.unitPrice) || 0),
-        discountRate: Number(pickField(r, mapping.discountRate) || 0),
-        taxRate: pickField(r, mapping.taxRate) !== "" ? Number(pickField(r, mapping.taxRate)) : settings.invoice.defaultTaxRate,
+        discountRate: parsePercentRate(pickField(r, mapping.discountRate), 0),
+        taxRate: parsePercentRate(pickField(r, mapping.taxRate), settings.invoice.defaultTaxRate),
       }));
 
       try {

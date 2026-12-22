@@ -84,6 +84,79 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _build_cades_bes_cms(parsed_cert: Any, cert_der: bytes, canonical_bytes: bytes, sign_fn) -> bytes:
+    """Build a detached CAdES-BES CMS ContentInfo conforming to ITIDA/ETA v1.0."""
+    from asn1crypto import cms, core, tsp, x509
+
+    content_digest = hashlib.sha256(canonical_bytes).digest()
+    cert_digest = hashlib.sha256(cert_der).digest()
+
+    signing_cert_v2 = tsp.SigningCertificateV2(
+        {
+            "certs": [
+                tsp.ESSCertIDv2(
+                    {
+                        "hash_algorithm": {"algorithm": "sha256"},
+                        "cert_hash": cert_digest,
+                        "issuer_serial": {
+                            "issuer": [x509.GeneralName(name="directory_name", value=parsed_cert.issuer)],
+                            "serial_number": parsed_cert.serial_number,
+                        },
+                    }
+                )
+            ]
+        }
+    )
+
+    # ITIDA / ETA requires content_type = id-digestedData (1.2.840.113549.1.7.5)
+    signed_attrs = cms.CMSAttributes(
+        [
+            cms.CMSAttribute({"type": "content_type", "values": ["digested_data"]}),
+            cms.CMSAttribute({"type": "message_digest", "values": [content_digest]}),
+            cms.CMSAttribute(
+                {"type": "signing_time", "values": [cms.Time({"utc_time": datetime.now(timezone.utc)})]}
+            ),
+            cms.CMSAttribute({"type": "signing_certificate_v2", "values": [signing_cert_v2]}),
+        ]
+    )
+
+    # Per RFC 5652, DER encode signedAttrs as SET OF (tag 0x31) before hashing/signing
+    attrs_der = signed_attrs.dump()
+    attrs_for_sig = b"\x31" + attrs_der[1:]
+    raw_sig = bytes(sign_fn(attrs_for_sig))
+
+    signer_info = cms.SignerInfo(
+        {
+            "version": "v1",
+            "sid": cms.SignerIdentifier(
+                {
+                    "issuer_and_serial_number": cms.IssuerAndSerialNumber(
+                        {"issuer": parsed_cert.issuer, "serial_number": parsed_cert.serial_number}
+                    )
+                }
+            ),
+            "digest_algorithm": {"algorithm": "sha256"},
+            "signed_attrs": signed_attrs,
+            "signature_algorithm": {"algorithm": "rsassa_pkcs1v15"},
+            "signature": core.OctetString(raw_sig),
+        }
+    )
+
+    # RFC 5652 & ITIDA: SignedData version v3 with detached digested_data encapContentInfo
+    signed_data = cms.SignedData(
+        {
+            "version": "v3",
+            "digest_algorithms": [{"algorithm": "sha256"}],
+            "encap_content_info": {"content_type": "digested_data"},
+            "certificates": [cms.CertificateChoices({"certificate": parsed_cert})],
+            "signer_infos": [signer_info],
+        }
+    )
+
+    content_info = cms.ContentInfo({"content_type": "signed_data", "content": signed_data})
+    return content_info.dump()
+
+
 def sign_cades_bes_pkcs11(canonical_bytes: bytes, pkcs11_lib: str, pin: str, cert_label_filter: str = "") -> Tuple[str, str]:
     """Produce a Base64-encoded CAdES-BES signature using a local PKCS#11 USB Token.
 
@@ -96,7 +169,7 @@ def sign_cades_bes_pkcs11(canonical_bytes: bytes, pkcs11_lib: str, pin: str, cer
 
     import pkcs11
     from pkcs11 import Attribute, KeyType, Mechanism, ObjectClass
-    from asn1crypto import cms, core, x509
+    from asn1crypto import x509
 
     lib = pkcs11.lib(pkcs11_lib)
     slots = lib.get_slots(token_present=True)
@@ -140,71 +213,13 @@ def sign_cades_bes_pkcs11(canonical_bytes: bytes, pkcs11_lib: str, pin: str, cer
         priv_key = priv_keys[0]
 
         parsed_cert = x509.Certificate.load(chosen_der)
-        content_digest = hashlib.sha256(canonical_bytes).digest()
-        cert_digest = hashlib.sha256(chosen_der).digest()
-
-        signing_cert_v2 = cms.SigningCertificateV2(
-            {
-                "certs": [
-                    cms.ESSCertIDv2(
-                        {
-                            "hash_algorithm": {"algorithm": "sha256"},
-                            "cert_hash": cert_digest,
-                            "issuer_serial": {
-                                "issuer": [{"directory_name": parsed_cert.issuer}],
-                                "serial_number": parsed_cert.serial_number,
-                            },
-                        }
-                    )
-                ]
-            }
+        cms_der = _build_cades_bes_cms(
+            parsed_cert,
+            chosen_der,
+            canonical_bytes,
+            lambda payload: priv_key.sign(payload, mechanism=Mechanism.SHA256_RSA_PKCS),
         )
-
-        signed_attrs = cms.CMSAttributes(
-            [
-                cms.CMSAttribute({"type": "content_type", "values": ["data"]}),
-                cms.CMSAttribute({"type": "message_digest", "values": [content_digest]}),
-                cms.CMSAttribute(
-                    {"type": "signing_time", "values": [cms.Time({"utc_time": datetime.now(timezone.utc)})]}
-                ),
-                cms.CMSAttribute({"type": "1.2.840.113549.1.9.16.2.47", "values": [signing_cert_v2]}),
-            ]
-        )
-
-        # Per RFC 5652, DER encode signedAttrs as SET OF (tag 0x31) before hashing/signing
-        attrs_der = signed_attrs.dump()
-        attrs_for_sig = b"\x31" + attrs_der[1:]
-        raw_sig = bytes(priv_key.sign(attrs_for_sig, mechanism=Mechanism.SHA256_RSA_PKCS))
-
-        signer_info = cms.SignerInfo(
-            {
-                "version": "v1",
-                "sid": cms.SignerIdentifier(
-                    {
-                        "issuer_and_serial_number": cms.IssuerAndSerialNumber(
-                            {"issuer": parsed_cert.issuer, "serial_number": parsed_cert.serial_number}
-                        )
-                    }
-                ),
-                "digest_algorithm": {"algorithm": "sha256"},
-                "signed_attrs": signed_attrs,
-                "signature_algorithm": {"algorithm": "rsassa_pkcs1v15"},
-                "signature": core.OctetString(raw_sig),
-            }
-        )
-
-        signed_data = cms.SignedData(
-            {
-                "version": "v1",
-                "digest_algorithms": [{"algorithm": "sha256"}],
-                "encap_content_info": {"content_type": "data"},
-                "certificates": [cms.CertificateChoices({"certificate": parsed_cert})],
-                "signer_infos": [signer_info],
-            }
-        )
-
-        content_info = cms.ContentInfo({"content_type": "signed_data", "content": signed_data})
-        return base64.b64encode(content_info.dump()).decode("ascii"), chosen_subject
+        return base64.b64encode(cms_der).decode("ascii"), chosen_subject
 
 
 class EtaApiClient:
