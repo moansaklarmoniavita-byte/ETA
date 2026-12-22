@@ -47,6 +47,77 @@ function parsePercentRate(raw: string, fallback: number): number {
   return num;
 }
 
+const ITEM_CODE_SLOT_RE = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|صنف|item[\s_]*code|itemcode|item|sku|code)\s*(\d+)$/i;
+
+function findSlotValue(row: Record<string, unknown>, slot: number, basePatterns: RegExp[]): string {
+  for (const [rawKey, rawVal] of Object.entries(row)) {
+    const key = rawKey.trim().replace(/\s+/g, " ");
+    for (const pat of basePatterns) {
+      const m = key.match(pat);
+      if (m && Number(m[1]) === slot) {
+        return rawVal === undefined || rawVal === null ? "" : String(rawVal).trim();
+      }
+    }
+  }
+  return "";
+}
+
+function extractLinesFromRow(
+  row: Record<string, unknown>,
+  mapping: MappingConfig,
+  defaultTaxRate: number
+): InvoiceLineInput[] {
+  // Detect horizontal numbered item columns: e.g. "كود المنتج 1", "كود المنتج 2", "السعر 1", "السعر2"
+  const slots = new Set<number>();
+  for (const rawKey of Object.keys(row)) {
+    const key = rawKey.trim().replace(/\s+/g, " ");
+    const m = key.match(ITEM_CODE_SLOT_RE);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1 && n <= 50) slots.add(n);
+    }
+  }
+
+  const sharedDiscount = parsePercentRate(pickField(row, mapping.discountRate), 0);
+  const sharedTaxRate = parsePercentRate(pickField(row, mapping.taxRate), defaultTaxRate);
+
+  if (slots.size >= 2) {
+    const sorted = Array.from(slots).sort((a, b) => a - b);
+    const out: InvoiceLineInput[] = [];
+    for (const slot of sorted) {
+      const code = findSlotValue(row, slot, [ITEM_CODE_SLOT_RE]);
+      if (!code) continue; // Skip empty item slots (e.g. invoice with 1 item when sheet has 2 slots)
+      const qtyRaw = findSlotValue(row, slot, [/^(?:الكمية|كمية|quantity|qty)\s*(\d+)$/i]);
+      const priceRaw = findSlotValue(row, slot, [/^(?:سعر\s+الوحدة|السعر|سعر|unit[\s_]*price|price)\s*(\d+)$/i]);
+      const desc = findSlotValue(row, slot, [/^(?:وصف\s+الصنف|الوصف|وصف|الصنف|description|desc)\s*(\d+)$/i]);
+      const discRaw = findSlotValue(row, slot, [/^(?:الخصم|خصم|discount[\s_]*rate|discount)\s*(\d+)$/i]);
+      const taxRaw = findSlotValue(row, slot, [/^(?:نسبة\s+الضريبة|الضريبة|ضريبة|tax[\s_]*rate|vat)\s*(\d+)$/i]);
+      const unitRaw = findSlotValue(row, slot, [/^(?:نوع\s+الوحدة|الوحدة|unit[\s_]*type|unit)\s*(\d+)$/i]);
+      out.push({
+        itemSuffix: code,
+        description: desc,
+        unitType: unitRaw ? unitRaw.toUpperCase() : undefined,
+        quantity: Number(qtyRaw || 1),
+        unitPrice: Number(priceRaw || 0),
+        discountRate: discRaw !== "" ? parsePercentRate(discRaw, 0) : sharedDiscount,
+        taxRate: taxRaw !== "" ? parsePercentRate(taxRaw, defaultTaxRate) : sharedTaxRate,
+      });
+    }
+    return out;
+  }
+
+  return [
+    {
+      itemSuffix: pickField(row, mapping.itemCode),
+      description: pickField(row, mapping.description),
+      quantity: Number(pickField(row, mapping.quantity) || 1),
+      unitPrice: Number(pickField(row, mapping.unitPrice) || 0),
+      discountRate: sharedDiscount,
+      taxRate: sharedTaxRate,
+    },
+  ];
+}
+
 export async function POST(req: NextRequest) {
   try {
     const user = await requireRole(["admin", "operator"]);
@@ -160,14 +231,9 @@ export async function POST(req: NextRequest) {
       const notes = pickField(head, mapping.notes) || null;
       const hasRowAddress = Boolean(rowGov || rowCity);
 
-      const lines: InvoiceLineInput[] = groupRows.map((r) => ({
-        itemSuffix: pickField(r, mapping.itemCode),
-        description: pickField(r, mapping.description),
-        quantity: Number(pickField(r, mapping.quantity) || 1),
-        unitPrice: Number(pickField(r, mapping.unitPrice) || 0),
-        discountRate: parsePercentRate(pickField(r, mapping.discountRate), 0),
-        taxRate: parsePercentRate(pickField(r, mapping.taxRate), settings.invoice.defaultTaxRate),
-      }));
+      const lines: InvoiceLineInput[] = groupRows.flatMap((r) =>
+        extractLinesFromRow(r, mapping, settings.invoice.defaultTaxRate)
+      );
 
       try {
         const inv = await createInvoiceRecord({

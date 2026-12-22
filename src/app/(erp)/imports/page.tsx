@@ -70,6 +70,16 @@ function autoMap(headers: string[]): Mapping {
   return m;
 }
 
+function detectMultiItemSlots(headers: string[]): number[] {
+  const re = /^(?:كود(?:\s+المنتج|\s+الصنف)?|الكود|صنف|item[\s_]*code|itemcode|item|sku|code)\s*(\d+)$/i;
+  const slots = new Set<number>();
+  for (const h of headers) {
+    const m = h.trim().replace(/\s+/g, " ").match(re);
+    if (m) slots.add(Number(m[1]));
+  }
+  return slots.size >= 2 ? Array.from(slots).sort((a, b) => a - b) : [];
+}
+
 interface SheetSource {
   id: string;
   name: string;
@@ -342,6 +352,12 @@ export default function ImportsPage() {
             <div>
               <h2 className="text-sm font-bold">ربط الأعمدة — {fileName}</h2>
               <p className="text-xs text-slate-500">تم العثور على {rows.length} صف و{headers.length} عمود</p>
+              {detectMultiItemSlots(headers).length >= 2 && (
+                <p className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  تم اكتشاف أعمدة منتجات متعددة في الصف الواحد ({detectMultiItemSlots(headers).join("، ")}) — سيتم دمج كل المنتجات غير الفارغة في نفس الفاتورة تلقائياً!
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <label className="inline-flex items-center gap-1.5 font-medium">

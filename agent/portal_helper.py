@@ -231,9 +231,14 @@ def click_visible_text(page: Page, candidates: list[str], exact: bool = False, t
     return False
 
 
-def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000) -> bool:
-    """Select an option from an open Fluent UI Callout/Listbox portal."""
+def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000, code_exact: bool = False) -> bool:
+    """Select an option from an open Fluent UI Callout/Listbox portal.
+
+    When code_exact=True (used for unit codes like EA, tax codes like T1/V009,
+    and EGS), matches strictly on a whole code token so 'EA' never matches 'ANN (Year)'.
+    """
     target = norm_ar(option_text)
+    token_pat = re.compile(rf"(?:^|[\s(\-/]){re.escape(target)}(?:$|[\s)\-/])")
     deadline = time.time() + timeout / 1000.0
     selector = (
         ".ms-Layer--fixed [role='option'], "
@@ -259,19 +264,34 @@ def pick_fluent_option(page: Page, option_text: str, timeout: int = 7000) -> boo
                         return True
                 except Exception:
                     continue
-            # 2. Substring normalized match
-            for i in range(count):
-                el = opts.nth(i)
-                try:
-                    if not el.is_visible():
+            # 2. Whole-token match for short codes (EA, T1, V009, EGS) — prevents 'ea' matching 'year'
+            if code_exact:
+                for i in range(count):
+                    el = opts.nth(i)
+                    try:
+                        if not el.is_visible():
+                            continue
+                        txt = norm_ar(el.inner_text())
+                        if token_pat.search(txt):
+                            el.scroll_into_view_if_needed()
+                            el.click()
+                            return True
+                    except Exception:
                         continue
-                    txt = norm_ar(el.inner_text())
-                    if target in txt or (len(txt) >= 3 and txt in target):
-                        el.scroll_into_view_if_needed()
-                        el.click()
-                        return True
-                except Exception:
-                    continue
+            else:
+                # 3. Substring normalized match (for Arabic names/cities/items)
+                for i in range(count):
+                    el = opts.nth(i)
+                    try:
+                        if not el.is_visible():
+                            continue
+                        txt = norm_ar(el.inner_text())
+                        if target in txt or (len(txt) >= 3 and txt in target):
+                            el.scroll_into_view_if_needed()
+                            el.click()
+                            return True
+                    except Exception:
+                        continue
         time.sleep(0.2)
     return False
 
@@ -287,11 +307,11 @@ def _open_fluent_control(control) -> None:
     control.click()
 
 
-def _select_fluent_control(page: Page, control, option_text: str, timeout: int = 7000) -> bool:
+def _select_fluent_control(page: Page, control, option_text: str, timeout: int = 7000, code_exact: bool = False) -> bool:
     control.wait_for(state="visible", timeout=10000)
     _open_fluent_control(control)
     time.sleep(0.35)
-    if pick_fluent_option(page, option_text, timeout=timeout):
+    if pick_fluent_option(page, option_text, timeout=timeout, code_exact=code_exact):
         time.sleep(0.3)
         return True
     # Fallback: type inside ComboBox input if present (never press Escape inside ms-Panel!)
@@ -300,7 +320,7 @@ def _select_fluent_control(page: Page, control, option_text: str, timeout: int =
         inp.click()
         inp.fill(option_text)
         time.sleep(0.6)
-        if pick_fluent_option(page, option_text, timeout=timeout):
+        if pick_fluent_option(page, option_text, timeout=timeout, code_exact=code_exact):
             time.sleep(0.3)
             return True
     return False
@@ -505,7 +525,13 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
         unit_price = str((line.get("unitValue") or {}).get("amountEGP") or 0)
         unit_type = str(line.get("unitType") or "EA").upper()
         disc_rate = float((line.get("discount") or {}).get("rate") or 0)
-        log_fn(f"  - بند {idx}: {item_code} × {qty} @ {unit_price}")
+        log_fn(f"  - بند {idx}/{len(lines)}: {item_code} × {qty} @ {unit_price} ({unit_type})")
+
+        # Ensure any previous drawer finished closing before opening a new line item drawer
+        open_panels = page.locator(".ms-Panel .ms-Panel-main")
+        if open_panels.count() > 0 and open_panels.first.is_visible():
+            open_panels.first.wait_for(state="hidden", timeout=8000)
+            time.sleep(0.3)
 
         # Click top command bar "+ اضافة تفاصيل" button
         add_detail_btn = items_section.locator("button.ms-Button--action.ms-Button--command").filter(has_text="اضافة تفاصيل").first
@@ -521,7 +547,7 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
         # Code type dropdown (index 0: GS1 / EGS)
         code_dd = panel.locator(".ms-Dropdown").nth(0)
         if item_type == "EGS" and "EGS" not in code_dd.inner_text().upper():
-            if not _select_fluent_control(page, code_dd, "EGS"):
+            if not _select_fluent_control(page, code_dd, "EGS", code_exact=True):
                 raise RuntimeError("تعذر تحويل نوع الكود من GS1 إلى EGS")
             time.sleep(0.8)
 
@@ -549,12 +575,12 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
         # Fill panel numeric inputs by exact <label> (immune to hidden/reordered fields)
         _fill_panel_field(panel, r"^\s*الكمية", qty, fallback_idx=2)
 
-        # Unit Type ComboBox (index 1 inside .ms-Panel)
+        # Unit Type ComboBox (index 1 inside .ms-Panel) — code_exact=True so 'EA' never matches 'ANN (Year)'!
         unit_combo = panel.locator(".ms-ComboBox").nth(1)
-        cur_unit = unit_combo.locator("input.ms-ComboBox-Input").first.input_value()
-        if unit_type not in cur_unit.upper():
-            if not _select_fluent_control(page, unit_combo, unit_type):
-                log_fn(f"! تنبيه: تعذر تغيير نوع الوحدة إلى {unit_type}")
+        cur_unit = (unit_combo.locator("input.ms-ComboBox-Input").first.input_value() or "").upper()
+        if not re.search(rf"(?:^|[\s(\-/]){re.escape(unit_type)}(?:$|[\s)\-/])", cur_unit):
+            if not _select_fluent_control(page, unit_combo, unit_type, code_exact=True):
+                raise RuntimeError(f"تعذر اختيار نوع الوحدة: {unit_type}")
 
         price_inp = _fill_panel_field(panel, r"^\s*سعر الوحدة", unit_price, fallback_idx=4)
         price_inp.press("Tab")
@@ -583,14 +609,14 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
             tax_row.wait_for(state="visible", timeout=8000)
 
             type_dd = tax_row.locator(".ms-Dropdown").nth(0)
-            if not _select_fluent_control(page, type_dd, t_type):
+            if not _select_fluent_control(page, type_dd, t_type, code_exact=True):
                 raise RuntimeError(f"تعذر اختيار نوع الضريبة: {t_type}")
             time.sleep(0.5)
 
             # Selecting T1 auto-defaults subtype to V009; only open if needed
             sub_dd = tax_row.locator(".ms-Dropdown").nth(1)
             if t_sub.upper() not in sub_dd.inner_text().upper():
-                if not _select_fluent_control(page, sub_dd, t_sub):
+                if not _select_fluent_control(page, sub_dd, t_sub, code_exact=True):
                     raise RuntimeError(f"تعذر اختيار النوع الفرعي للضريبة: {t_sub}")
                 time.sleep(0.3)
 
