@@ -306,6 +306,23 @@ def _select_fluent_control(page: Page, control, option_text: str, timeout: int =
     return False
 
 
+def _fill_panel_field(panel, label_regex: str, value: str, fallback_idx: Optional[int] = None):
+    """Fill a Fluent UI .ms-TextField inside an .ms-Panel by its exact <label> text."""
+    pat = re.compile(label_regex)
+    field = panel.locator(".ms-TextField").filter(has=panel.locator("label", has_text=pat)).first
+    if field.count() > 0:
+        inp = field.locator("input.ms-TextField-field:not([disabled]):not([readonly])").first
+    elif fallback_idx is not None:
+        inp = panel.locator(".ms-TextField input.ms-TextField-field").nth(fallback_idx)
+    else:
+        raise RuntimeError(f"تعذر العثور على الحقل: {label_regex}")
+    inp.wait_for(state="visible", timeout=8000)
+    inp.scroll_into_view_if_needed()
+    inp.click()
+    inp.fill(str(value))
+    return inp
+
+
 def _click_wizard_continue(page: Page) -> None:
     btn = page.locator("div.navigation button.ms-Button--primary:not(.previousBtn-documentSubmission)").filter(has_text="استمر").first
     if btn.count() == 0:
@@ -458,14 +475,14 @@ def fill_buyer_step(page: Page, doc: dict, log_fn=log) -> None:
             raise RuntimeError(f"تعذر اختيار المدينة: {city}")
         time.sleep(0.4)
 
-    # Once مصر is selected: .ms-TextField [0] = رقم المبنى *, [1] = اسم الشارع *
-    addr_inputs = panel.locator(".ms-TextField input.ms-TextField-field")
-    addr_inputs.nth(0).click()
-    addr_inputs.nth(0).fill(bldg)
-    addr_inputs.nth(1).click()
-    addr_inputs.nth(1).fill(street)
+    # Fill by exact Fluent UI <label> (order after مصر is: 0=رقم المبنى, 1=الدور, 2=الشقة, 3=اسم الشارع)
+    _fill_panel_field(panel, r"^\s*رقم المبنى", bldg, fallback_idx=0)
+    _fill_panel_field(panel, r"^\s*اسم الشارع\s*\*?\s*$", street, fallback_idx=3)
+    time.sleep(0.3)
     # Never press Enter inside .ms-Panel (triggers draft save check HTTP 400); click حفظ directly
-    panel.locator(".ms-Panel-footer button.ms-Button--primary").first.click()
+    save_btn = panel.locator(".ms-Panel-footer button.ms-Button--primary:not(.is-disabled)").first
+    save_btn.wait_for(state="visible", timeout=8000)
+    save_btn.click()
     panel.wait_for(state="hidden", timeout=10000)
     time.sleep(0.6)
 
@@ -529,11 +546,8 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
                 raise RuntimeError(f"لم يُعثر على الصنف في البوابة بعد البحث بـ {search_query}")
         time.sleep(0.8)
 
-        # Fill panel numeric inputs: [2]=الكمية, [4]=سعر الوحدة ج.م, [6]=خصم %
-        text_inputs = panel.locator(".ms-TextField input.ms-TextField-field")
-        qty_inp = text_inputs.nth(2)
-        qty_inp.click()
-        qty_inp.fill(qty)
+        # Fill panel numeric inputs by exact <label> (immune to hidden/reordered fields)
+        _fill_panel_field(panel, r"^\s*الكمية", qty, fallback_idx=2)
 
         # Unit Type ComboBox (index 1 inside .ms-Panel)
         unit_combo = panel.locator(".ms-ComboBox").nth(1)
@@ -542,16 +556,12 @@ def fill_lines_step(page: Page, doc: dict, log_fn=log) -> None:
             if not _select_fluent_control(page, unit_combo, unit_type):
                 log_fn(f"! تنبيه: تعذر تغيير نوع الوحدة إلى {unit_type}")
 
-        price_inp = text_inputs.nth(4)
-        price_inp.click()
-        price_inp.fill(unit_price)
+        price_inp = _fill_panel_field(panel, r"^\s*سعر الوحدة", unit_price, fallback_idx=4)
         price_inp.press("Tab")
         time.sleep(0.3)
 
         if disc_rate > 0:
-            disc_inp = text_inputs.nth(6)
-            disc_inp.click()
-            disc_inp.fill(str(disc_rate))
+            disc_inp = _fill_panel_field(panel, r"^\s*خصم", str(disc_rate), fallback_idx=6)
             disc_inp.press("Tab")
             time.sleep(0.3)
 
